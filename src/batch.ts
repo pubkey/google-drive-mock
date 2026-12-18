@@ -43,6 +43,7 @@ export const handleBatchRequest = (req: Request, res: Response) => {
     }
 
     const parts = parseMultipart(rawBody, boundary);
+    res.locals.batchMethods = parts.map(part => part.method);
     const responses: BatchResponse[] = [];
 
     for (const part of parts) {

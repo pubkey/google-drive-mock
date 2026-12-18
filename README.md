@@ -56,6 +56,16 @@ server.close();
 
 ```
 
+### Simulate the response times of Google Drive
+
+By default the mock answers almost immediately. Set `simulateDelay` to `true` to make each operation take about as long as on the real Google Drive API:
+
+```typescript
+const server = startServer(3000, 'localhost', { simulateDelay: true });
+```
+
+The times were measured once on the real API with small files. For example, reading metadata takes about 0.3 seconds, creating a file 0.7 seconds and uploading content 1.3 seconds. They vary randomly within the measured range and do not depend on the file size.
+
 ## Tech
 
 - TypeScript

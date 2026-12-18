@@ -2,6 +2,12 @@ export interface AppConfig {
     serverLagBefore?: number;
     apiEndpoint?: string;
     serverLagAfter?: number;
+    /**
+     * If true, each response takes about as long as the same operation
+     * takes on the real Google Drive API.
+     * @default false
+     */
+    simulateDelay?: boolean;
 }
 
 declare global {
