@@ -1,11 +1,24 @@
 import express, { Request, Response } from 'express';
 import { driveStore, generateDriveFileId } from '../store';
 import { toV2File, fromV2Update } from '../mappers';
-import { splitOutsideLiterals, unescapeLiteral } from '../query-literal';
+import { equalsIgnoreCase, splitOutsideLiterals, unescapeLiteral } from '../query-literal';
+import { sendFileNotFoundV2, sendMedia, sendNotModifiedIfMatches, sendPreconditionFailed } from '../responses';
 import { AppConfig } from '../types';
 
 export const createV2Router = (config: AppConfig) => {
     const app = express.Router();
+
+    // The ETag header of v2 responses is equal to the etag in the body
+    app.use((req, res, next) => {
+        const originalJson = res.json;
+        res.json = (body) => {
+            if (res.statusCode === 200 && body && typeof body.etag === 'string') {
+                res.setHeader('ETag', body.etag);
+            }
+            return originalJson.call(res, body);
+        };
+        next();
+    });
 
     // V2 Files: Create
     app.post('/drive/v2/files', (req: Request, res: Response) => {
@@ -48,30 +61,18 @@ export const createV2Router = (config: AppConfig) => {
         const file = driveStore.getFile(fileId);
 
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
-        }
-
-        if (file.etag) {
-            res.setHeader('ETag', file.etag);
         }
 
         if (req.query.alt === 'media') {
-            if (file.mimeType) {
-                res.setHeader('Content-Type', file.mimeType);
-            }
-            if (file.content === undefined) {
-                res.send("");
-                return;
-            }
-            if (typeof file.content === 'object') {
-                res.json(file.content);
-            } else {
-                res.send(file.content);
-            }
+            sendMedia(req, res, file, true);
             return;
         }
 
+        if (sendNotModifiedIfMatches(req, res, file.etag)) {
+            return;
+        }
         res.json(toV2File(file));
     });
 
@@ -84,7 +85,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
         // Mock export: just return content. Real API validates mimeType compatibility.
@@ -100,7 +101,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -127,7 +128,7 @@ export const createV2Router = (config: AppConfig) => {
 
         const existingFile = driveStore.getFile(fileId);
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -137,7 +138,7 @@ export const createV2Router = (config: AppConfig) => {
             const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
             const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
             if (cleanIfMatch !== cleanEtag) {
-                res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
+                sendPreconditionFailed(res);
                 return;
             }
         }
@@ -180,7 +181,7 @@ export const createV2Router = (config: AppConfig) => {
 
         const existingFile = driveStore.getFile(fileId);
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -190,7 +191,7 @@ export const createV2Router = (config: AppConfig) => {
             const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
             const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
             if (cleanIfMatch !== cleanEtag) {
-                res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
+                sendPreconditionFailed(res);
                 return;
             }
         }
@@ -232,7 +233,7 @@ export const createV2Router = (config: AppConfig) => {
                 return parts.every(part => {
                     if (part.startsWith("title = '")) {
                         const title = unescapeLiteral(part.match(/title = '(.*)'/)?.[1]);
-                        return file.name === title;
+                        return equalsIgnoreCase(file.name, title);
                     }
 
                     if (part.startsWith("title contains '")) {
@@ -242,7 +243,7 @@ export const createV2Router = (config: AppConfig) => {
 
                     if (part.startsWith("name = '")) {
                         const name = unescapeLiteral(part.match(/name = '(.*)'/)?.[1]);
-                        return file.name === name;
+                        return equalsIgnoreCase(file.name, name);
                     }
                     if (part.startsWith("name contains '")) {
                         const token = unescapeLiteral(part.match(/name contains '(.*)'/)?.[1]);
@@ -384,7 +385,7 @@ export const createV2Router = (config: AppConfig) => {
         // Tests show it returns 412 Precondition Failed when '*' is used.
         const ifNoneMatch = req.headers['if-none-match'];
         if (ifNoneMatch) {
-            res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
+            sendPreconditionFailed(res, 'If-None-Match');
             return;
         }
 
@@ -468,7 +469,7 @@ export const createV2Router = (config: AppConfig) => {
 
         const existingFile = driveStore.getFile(fileId);
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -478,7 +479,7 @@ export const createV2Router = (config: AppConfig) => {
             const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
             const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
             if (cleanIfMatch !== cleanEtag) {
-                res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
+                sendPreconditionFailed(res);
                 return;
             }
         }
@@ -556,7 +557,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const file = driveStore.updateFile(fileId, { trashed: true });
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
         res.json(toV2File(file));
@@ -571,7 +572,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const file = driveStore.updateFile(fileId, { trashed: false });
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
         res.json(toV2File(file));
@@ -594,7 +595,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const existingFile = driveStore.getFile(fileId);
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -621,7 +622,7 @@ export const createV2Router = (config: AppConfig) => {
         const now = new Date().toISOString();
         const file = driveStore.updateFile(fileId, { modifiedTime: now });
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
         res.json(toV2File(file));
@@ -636,7 +637,7 @@ export const createV2Router = (config: AppConfig) => {
         }
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -661,7 +662,7 @@ export const createV2Router = (config: AppConfig) => {
         const { fileId, parentId } = req.params as { fileId: string, parentId: string };
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -691,7 +692,7 @@ export const createV2Router = (config: AppConfig) => {
 
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -714,7 +715,7 @@ export const createV2Router = (config: AppConfig) => {
         const { fileId, parentId } = req.params as { fileId: string, parentId: string };
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -735,7 +736,7 @@ export const createV2Router = (config: AppConfig) => {
         const fileId = req.params.fileId as string;
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -768,7 +769,7 @@ export const createV2Router = (config: AppConfig) => {
         const { fileId, revisionId } = req.params as { fileId: string, revisionId: string };
         const file = driveStore.getFile(fileId);
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -806,7 +807,7 @@ export const createV2Router = (config: AppConfig) => {
 
         // V2 specific: often returns 404 for not found, same as V3 check
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV2(res, fileId);
             return;
         }
 
@@ -817,12 +818,14 @@ export const createV2Router = (config: AppConfig) => {
             const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
             const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
             if (cleanIfMatch !== cleanEtag) {
-                res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
+                sendPreconditionFailed(res);
                 return;
             }
         }
 
         driveStore.deleteFile(fileId);
+        // The real API sends this constant value, it is the etag of an empty response
+        res.setHeader('ETag', '"vyGp6PvFo4RvsFtPoIWeCReyIC8"');
         res.status(204).send();
     });
 

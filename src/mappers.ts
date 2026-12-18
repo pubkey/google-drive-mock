@@ -7,7 +7,7 @@ import { DriveFile } from './store';
 export function toV3File(file: DriveFile): Record<string, unknown> {
     const v3: Record<string, unknown> = {};
     for (const key of Object.keys(file)) {
-        if (key === 'etag' || key === 'content') {
+        if (key === 'etag' || key === 'mediaEtag' || key === 'content') {
             continue;
         }
         v3[key] = file[key];
@@ -22,7 +22,7 @@ export function toV2File(file: DriveFile): Record<string, unknown> {
     return {
         kind: 'drive#file',
         id: file.id,
-        etag: file.etag || `"${file.version}"`, // V2 uses etags frequently
+        etag: file.etag,
         selfLink: `http://localhost/drive/v2/files/${file.id}`, // Mock link
         title: file.name,
         mimeType: file.mimeType,

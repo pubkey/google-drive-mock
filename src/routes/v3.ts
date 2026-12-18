@@ -1,7 +1,8 @@
 import express, { Request, Response } from 'express';
 import { driveStore } from '../store';
 import { applyFields, toV3File } from '../mappers';
-import { getInsideLiteral, unescapeLiteral } from '../query-literal';
+import { equalsIgnoreCase, getInsideLiteral, unescapeLiteral } from '../query-literal';
+import { sendFileNotFoundV3, sendMedia } from '../responses';
 
 export const createV3Router = () => {
     const app = express.Router();
@@ -100,11 +101,11 @@ export const createV3Router = () => {
                 // name = '...'
                 if (part.startsWith("name = '")) {
                     const finalName = unescapeLiteral(part.match(/name = '(.*)'/)?.[1]);
-                    return file.name === finalName;
+                    return equalsIgnoreCase(file.name, finalName);
                 }
                 if (part.startsWith("name != '")) {
                     const finalName = unescapeLiteral(part.match(/name != '(.*)'/)?.[1]);
-                    return file.name !== finalName;
+                    return !equalsIgnoreCase(file.name, finalName);
                 }
                 // name contains '...'
                 if (part.startsWith("name contains '")) {
@@ -391,20 +392,11 @@ export const createV3Router = () => {
 
         const existingFile = driveStore.getFile(fileId);
         if (!existingFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV3(res, fileId);
             return;
         }
 
-        const ifMatchHeader = req.headers['if-match'];
-        const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-        if (ifMatch && ifMatch !== '*') {
-            const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
-            const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
-            if (cleanIfMatch !== cleanEtag) {
-                res.status(412).json({ error: { code: 412, message: "Precondition Failed" } });
-                return;
-            }
-        }
+        // v3 ignores the If-Match header, the last write wins
 
         const uploadType = req.query.uploadType as string;
 
@@ -524,7 +516,7 @@ export const createV3Router = () => {
         const file = driveStore.getFile(fileId);
 
         if (!file) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV3(res, fileId);
             return;
         }
 
@@ -547,20 +539,7 @@ export const createV3Router = () => {
         }
 
         if (req.query.alt === 'media') {
-            if (file.mimeType) {
-                res.setHeader('Content-Type', file.mimeType);
-            }
-            if (file.content === undefined) {
-                res.send("");
-                return;
-            }
-            if (Buffer.isBuffer(file.content)) {
-                res.send(file.content);
-            } else if (typeof file.content === 'object') {
-                res.json(file.content);
-            } else {
-                res.send(file.content);
-            }
+            sendMedia(req, res, file, false);
             return;
         }
 
@@ -591,7 +570,7 @@ export const createV3Router = () => {
         const updatedFile = driveStore.updateFile(fileId, updates);
 
         if (!updatedFile) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV3(res, fileId);
             return;
         }
 
@@ -632,7 +611,7 @@ export const createV3Router = () => {
         const deleted = driveStore.deleteFile(fileId);
 
         if (!deleted) {
-            res.status(404).json({ error: { code: 404, message: "File not found" } });
+            sendFileNotFoundV3(res, fileId);
             return;
         }
 
