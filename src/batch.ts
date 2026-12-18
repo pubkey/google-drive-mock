@@ -1,5 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { STATUS_CODES } from 'http';
 import { driveStore } from './store';
+import { applyFields, toV3File } from './mappers';
+import { fileNotFoundV3Body } from './responses';
 import { Request, Response } from 'express';
 
 interface BatchPart {
@@ -72,13 +75,16 @@ function processPart(part: BatchPart, req: Request): BatchResponse {
         });
     }
 
+    // Like the normal v3 routes, return only the selected fields
+    const select = (body: unknown) => query['fields'] ? applyFields(body, query['fields']) : body;
+
     try {
         // GET File
         if (part.method === 'GET' && fileIdMatch) {
             const fileId = fileIdMatch[1];
             const file = driveStore.getFile(fileId);
 
-            if (!file) return { contentId: part.contentId, statusCode: 404, body: { error: { code: 404, message: 'File not found' } } };
+            if (!file) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
 
             if (query['alt'] === 'media') {
                 // Return 302 Redirect to download URL
@@ -103,7 +109,7 @@ function processPart(part: BatchPart, req: Request): BatchResponse {
                 };
             }
 
-            return { contentId: part.contentId, statusCode: 200, body: file };
+            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(file)) };
         }
 
         // GET Files List
@@ -112,11 +118,11 @@ function processPart(part: BatchPart, req: Request): BatchResponse {
             return {
                 contentId: part.contentId,
                 statusCode: 200,
-                body: {
+                body: select({
                     kind: "drive#fileList",
                     incompleteSearch: false,
-                    files: files
-                }
+                    files: files.map(toV3File)
+                })
             };
         }
 
@@ -144,20 +150,20 @@ function processPart(part: BatchPart, req: Request): BatchResponse {
                 mimeType: part.body.mimeType,
                 parents: part.body.parents
             });
-            return { contentId: part.contentId, statusCode: 200, body: newFile };
+            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(newFile)) };
         }
 
         if (part.method === 'PATCH' && fileIdMatch) {
             const fileId = fileIdMatch[1];
             const updated = driveStore.updateFile(fileId, part.body);
-            if (!updated) return { contentId: part.contentId, statusCode: 404, body: { error: { code: 404, message: 'File not found' } } };
-            return { contentId: part.contentId, statusCode: 200, body: updated };
+            if (!updated) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
+            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(updated)) };
         }
 
         if (part.method === 'DELETE' && fileIdMatch) {
             const fileId = fileIdMatch[1];
             const deleted = driveStore.deleteFile(fileId);
-            if (!deleted) return { contentId: part.contentId, statusCode: 404, body: { error: { code: 404, message: 'File not found' } } };
+            if (!deleted) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
             return { contentId: part.contentId, statusCode: 204 }; // No body
         }
 
@@ -169,30 +175,34 @@ function processPart(part: BatchPart, req: Request): BatchResponse {
 }
 
 function buildMultipartResponse(responses: BatchResponse[], boundary: string): string {
-    let output = '';
+    // The real API sends an empty line before the first boundary
+    let output = '\r\n';
 
     for (const response of responses) {
         output += `--${boundary}\r\n`;
         output += `Content-Type: application/http\r\n`;
-        output += `Content-ID: ${response.contentId}\r\n\r\n`;
+        if (response.contentId) {
+            // '<item-0>' is answered with '<response-item-0>'
+            output += `Content-ID: ${response.contentId.replace(/^<?/, '$&response-')}\r\n`;
+        }
+        output += `\r\n`;
 
-        output += `HTTP/1.1 ${response.statusCode} ${(response.statusCode === 200 ? 'OK' : (response.statusCode === 302 ? 'Found' : ''))}\r\n`;
-        output += `Content-Type: application/json; charset=UTF-8\r\n`; // Always adding this might be weird for 302/204 but ok for now
+        const body = response.body ? JSON.stringify(response.body, null, 2) + '\n' : '';
+        output += `HTTP/1.1 ${response.statusCode} ${STATUS_CODES[response.statusCode] || ''}\r\n`;
+        if (body) {
+            output += `Content-Type: application/json; charset=UTF-8\r\n`;
+        }
+        output += `Content-Length: ${Buffer.byteLength(body)}\r\n`;
 
         if (response.headers) {
             for (const [key, value] of Object.entries(response.headers)) {
                 output += `${key}: ${value}\r\n`;
             }
         }
-        output += `\r\n`; // End headers
-
-        if (response.body) {
-            output += JSON.stringify(response.body) + '\r\n';
-        }
-        output += '\r\n';
+        output += `\r\n${body}\r\n`;
     }
 
-    output += `--${boundary}--`;
+    output += `--${boundary}--\r\n`;
     return output;
 }
 

@@ -15,7 +15,10 @@ export interface DriveFile {
     kind: string;
     parents?: string[];
     version: number;
+    /** Changes on every update. Only valid value for If-Match. */
     etag: string;
+    /** Returned by v2 alt=media. Changes only when the content changes. */
+    mediaEtag: string;
     trashed: boolean;
     createdTime: string;
     modifiedTime: string;
@@ -52,10 +55,28 @@ export interface DriveAbout {
 export class DriveStore {
     private files: Map<string, DriveFile>;
     private changes: DriveChange[];
+    private lastEtagTime = 0;
 
     constructor() {
         this.files = new Map();
         this.changes = [];
+    }
+
+    /**
+     * Like in the real API, the etag of a file is the base64 encoded time
+     * of its last change. Never returns the same value twice.
+     */
+    private createEtag(): string {
+        this.lastEtagTime = Math.max(Date.now(), this.lastEtagTime + 1);
+        return `"${Buffer.from(String(this.lastEtagTime)).toString('base64url')}"`;
+    }
+
+    /**
+     * The real API uses a base64 encoded signed 32 bit integer that is different for
+     * each written content, also when the same content is written again.
+     */
+    private createMediaEtag(): string {
+        return `"${Buffer.from(String(crypto.randomBytes(4).readInt32BE())).toString('base64url')}"`;
     }
 
     private calculateStats(content: unknown): { size: string, md5Checksum: string } {
@@ -95,7 +116,8 @@ export class DriveStore {
             ...file,
             id,
             version: 1, // Initialize version
-            etag: '"1"', // Initialize etag
+            etag: this.createEtag(),
+            mediaEtag: this.createMediaEtag(),
             // Ensure calculated stats override provided ones
             size: stats.size,
             md5Checksum: stats.md5Checksum
@@ -113,7 +135,7 @@ export class DriveStore {
         // If content is being updated, recalculate stats
         let statsUpdates = {};
         if (updates.content !== undefined) {
-            statsUpdates = this.calculateStats(updates.content);
+            statsUpdates = { ...this.calculateStats(updates.content), mediaEtag: this.createMediaEtag() };
         }
 
         // Merge updates and increment version
@@ -123,7 +145,7 @@ export class DriveStore {
             ...updates,
             ...statsUpdates,
             version: newVersion,
-            etag: `"${newVersion}"`,
+            etag: this.createEtag(),
             modifiedTime: updates.modifiedTime || new Date().toISOString()
         };
         this.files.set(id, updatedFile);

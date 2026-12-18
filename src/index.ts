@@ -4,6 +4,7 @@ import { driveStore } from './store';
 import { handleBatchRequest } from './batch';
 import { createV2Router } from './routes/v2';
 import { createV3Router } from './routes/v3';
+import { sendInvalidCredentials, sendMissingCredentials, setCorsAndCacheHeaders } from './responses';
 import { AppConfig } from './types';
 
 const createApp = (config: AppConfig = {}) => {
@@ -13,9 +14,11 @@ const createApp = (config: AppConfig = {}) => {
     }
 
     const app = express();
-    app.use(cors({
-        exposedHeaders: ['ETag', 'Date', 'Content-Length']
-    }));
+    app.use(cors());
+    app.use((req, res, next) => {
+        setCorsAndCacheHeaders(res);
+        next();
+    });
     app.set('etag', false); // Disable default ETag generation to match Real API behavior
 
     // Random delay to simulate real-world network latency (0-20ms)
@@ -78,13 +81,13 @@ const createApp = (config: AppConfig = {}) => {
         const authHeader = Array.isArray(authHeaderVal) ? authHeaderVal[0] : authHeaderVal;
 
         if (!authHeader) {
-            res.status(401).json({ error: { code: 401, message: "Unauthorized: No token provided" } });
+            sendMissingCredentials(res);
             return;
         }
 
         const token = authHeader.split(' ')[1];
         if (!validTokens.includes(token)) {
-            res.status(401).json({ error: { code: 401, message: "Unauthorized: Invalid token" } });
+            sendInvalidCredentials(res);
             return;
         }
         next();

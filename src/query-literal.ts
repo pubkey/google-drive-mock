@@ -51,3 +51,10 @@ export function splitOutsideLiterals(str: string, separator: string): string[] {
     ret.push(str.substring(start));
     return ret;
 }
+
+/**
+ * Names are compared case-insensitive in the search of the real API.
+ */
+export function equalsIgnoreCase(a: string | undefined, b: string | undefined): boolean {
+    return a !== undefined && b !== undefined && a.toLowerCase() === b.toLowerCase();
+}
