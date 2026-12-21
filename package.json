@@ -37,6 +37,9 @@
     "url": "https://github.com/pubkey/google-drive-mock/issues"
   },
   "homepage": "https://github.com/pubkey/google-drive-mock#readme",
+  "dependencies": {
+    "cors": "2.8.6"
+  },
   "peerDependencies": {
     "express": "^5.2.1"
   },
@@ -49,7 +52,6 @@
     "@vitest/browser": "4.0.18",
     "@vitest/browser-playwright": "4.0.18",
     "async-test-util": "2.5.0",
-    "cors": "2.8.6",
     "dotenv": "17.2.3",
     "eslint": "9.39.2",
     "express": "5.2.1",
