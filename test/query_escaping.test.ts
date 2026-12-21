@@ -85,7 +85,9 @@ describe('Query string literal escaping', () => {
         await createFiles(parentId);
         for (const name of names) {
             const found = await query(`name = '${escapeQueryValue(name)}' and trashed = false and '${parentId}' in parents`);
-            expect(found, name).toEqual([name]);
+            // Google Drive compares names case-insensitive
+            const expected = names.filter(n => n.toLowerCase() === name.toLowerCase()).sort();
+            expect(found, name).toEqual(expected);
         }
     }, 120000);
 
