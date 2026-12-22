@@ -3,6 +3,7 @@ import {
     ApiError, ApiVersion, fieldNotWritable, fileNeverWritable, fileNotFound,
     notSupportedForAppDataContentsV2, notSupportedForAppDataFolderFiles
 } from './errors';
+import { checkCreateInSpace } from './scopes';
 import { DriveFile, FOLDER_MIME_TYPE, FileMetadata, Space, driveStore, isWellFormedFileId } from './store';
 
 const MAX_NAME_LENGTH = 10000;
@@ -123,7 +124,10 @@ function parseCommonMetadata(body: Record<string, unknown>, version: ApiVersion)
     };
 }
 
-export function parseCreateMetadata(body: Record<string, unknown>, version: ApiVersion): FileMetadata & { id?: string } {
+/**
+ * @param checkScopes A resumable upload checks the scopes only at the end
+ */
+export function parseCreateMetadata(body: Record<string, unknown>, version: ApiVersion, checkScopes = true): FileMetadata & { id?: string } {
     const metadata: FileMetadata & { id?: string } = parseCommonMetadata(body, version);
     if (version === 'v3') {
         if ([...READ_ONLY_V3, 'trashed'].some(name => body[name] !== undefined)) throw fieldNotWritable();
@@ -153,6 +157,7 @@ export function parseCreateMetadata(body: Record<string, unknown>, version: ApiV
         }
         metadata.parents = parents;
     }
+    if (checkScopes) checkCreateInSpace(getSpace(metadata.parents), version);
     // The IDs of generateIds can only be used in their space
     if (metadata.id && !driveStore.isIdOfSpace(metadata.id, getSpace(metadata.parents))) {
         throw notSupportedForAppDataFolderFiles();
@@ -213,7 +218,9 @@ export function parseUpdateMetadata(
         moved = [driveStore.rootId];
     }
     if (moved) {
-        if (getSpace(moved) !== file.space) throw notSupportedForAppDataFolderFiles();
+        if (getSpace(moved) !== file.space) {
+            throw version === 'v2' ? notSupportedForAppDataContentsV2() : notSupportedForAppDataFolderFiles();
+        }
         metadata.parents = moved;
     }
     return metadata;

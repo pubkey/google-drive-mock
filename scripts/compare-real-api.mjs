@@ -1081,6 +1081,9 @@ const SCOPE_TOKENS = {
     drive: 'GDRIVE_TOKEN_DRIVE'
 };
 
+/** The default tokens of the mock with the same scopes, the mock does not know the scope drive */
+const MOCK_SCOPE_TOKENS = { driveFile: 'drive-file-token', appdataOnly: 'app-data-token', drive: 'valid-token' };
+
 async function main() {
     const targets = process.argv.slice(2).filter(a => a === 'mock' || a === 'real');
     // Run only some sections: npm run compare -- --only=search,batch
@@ -1089,7 +1092,7 @@ async function main() {
     dotenv.config({ path: path.join(root, '.ENV'), quiet: true });
     fs.mkdirSync(outDir, { recursive: true });
 
-    // Optional tokens with other scopes for the appdata section, the mock has no scopes
+    // Optional tokens with other scopes for the appdata section
     const scopeTokens = Object.fromEntries(Object.entries(SCOPE_TOKENS)
         .map(([key, env]) => [key, (process.env[env] || '').trim()])
         .filter(([, value]) => value));
@@ -1102,7 +1105,7 @@ async function main() {
         await Promise.all(all.flatMap(target => ['node', 'browser'].map(async where => {
             const args = target === 'real'
                 ? { base: 'https://www.googleapis.com', token: (process.env.GDRIVE_TOKEN || '').trim(), only, scopeTokens }
-                : { base, token: 'valid-token', only, scopeTokens: Object.fromEntries(Object.keys(scopeTokens).map(key => [key, 'valid-token'])) };
+                : { base, token: 'valid-token', only, scopeTokens: Object.fromEntries(Object.keys(scopeTokens).map(key => [key, MOCK_SCOPE_TOKENS[key]])) };
             let result;
             if (where === 'node') {
                 result = await probe(args);

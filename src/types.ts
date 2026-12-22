@@ -8,6 +8,13 @@ export interface AppConfig {
      * @default false
      */
     simulateDelay?: boolean;
+    /**
+     * The accepted tokens and their OAuth scopes, like
+     * { 'my-token': ['https://www.googleapis.com/auth/drive.file'] }.
+     * Known scopes are drive.file and drive.appdata.
+     * @default the tokens of DEFAULT_TOKENS in scopes.ts
+     */
+    tokens?: Record<string, string[]>;
 }
 
 declare global {

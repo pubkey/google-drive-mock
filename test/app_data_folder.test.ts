@@ -118,6 +118,26 @@ describe('appDataFolder', () => {
             expectError(await call('PUT', '/drive/v2/files/appDataFolder?fields=id', {}), 403, 'forbidden', 'File not mutable', 'file.immutable');
         }, LONG);
 
+        it('the folder can not be deleted, trashed, uploaded to or copied', async () => {
+            const NEVER = 'This file is never writable.';
+            expectError(await call('DELETE', '/drive/v3/files/appDataFolder'), 403, 'fileNeverWritable', NEVER);
+            expectError(await call('DELETE', `/drive/v3/files/${appDataId}`), 403, 'fileNeverWritable', NEVER);
+            expectError(await call('DELETE', '/drive/v2/files/appDataFolder'), 403, 'forbidden', 'File not mutable', 'file.immutable');
+            expectError(await call('PATCH', '/drive/v3/files/appDataFolder?fields=id', { trashed: true }), 403, 'fileNeverWritable', NEVER);
+            for (const action of ['trash', 'untrash', 'touch']) {
+                expectError(await call('POST', `/drive/v2/files/appDataFolder/${action}?fields=id`), 403, 'forbidden', 'File not mutable', 'file.immutable');
+            }
+            const text = { 'Content-Type': 'text/plain' };
+            expectError(await call('PATCH', '/upload/drive/v3/files/appDataFolder?uploadType=media&fields=id', 'abc', text), 403, 'fileNeverWritable', NEVER);
+            expectError(await call('PUT', '/upload/drive/v2/files/appDataFolder?uploadType=media&fields=id', 'abc', text), 403, 'forbidden', 'File not mutable', 'file.immutable');
+            const multipart = '--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b\r\nContent-Type: text/plain\r\n\r\nabc\r\n--b--';
+            expectError(await call('PATCH', '/upload/drive/v3/files/appDataFolder?uploadType=multipart&fields=id', multipart, {
+                'Content-Type': 'multipart/related; boundary=b'
+            }), 403, 'fileNeverWritable', NEVER);
+            expectError(await call('POST', '/drive/v3/files/appDataFolder/copy?fields=id', {}), 403, 'cannotCopyFile', 'This file cannot be copied by the user.');
+            expect((await call('GET', '/drive/v3/files/appDataFolder?fields=id,trashed')).json).toEqual({ id: appDataId, trashed: false });
+        }, LONG);
+
         it('the folder itself is not listed', async () => {
             expect(ids(await call('GET', '/drive/v3/files?spaces=appDataFolder&pageSize=1000&fields=files(id)'))).not.toContain(appDataId);
             expect(ids(await call('GET', `/drive/v3/files?spaces=appDataFolder&pageSize=1000&q=${encodeURIComponent(`mimeType = '${FOLDER}'`)}`)))
@@ -347,7 +367,10 @@ describe('appDataFolder', () => {
                 call('PATCH', `/drive/v2/files/${driveFile}`, { parents: [{ id: 'appDataFolder' }] }),
                 call('PATCH', `/drive/v2/files/${file}`, { parents: [{ id: config.testFolderId }] }),
                 call('POST', `/drive/v2/files/${driveFile}/parents?fields=id`, { id: 'appDataFolder' }),
-                call('DELETE', `/drive/v2/files/${file}/parents/appDataFolder`)
+                call('DELETE', `/drive/v2/files/${file}/parents/appDataFolder`),
+                call('PATCH', `/drive/v2/files/${driveFile}?addParents=appDataFolder&removeParents=${config.testFolderId}&fields=id`, {}),
+                call('PATCH', `/drive/v2/files/${file}?addParents=${config.testFolderId}&removeParents=appDataFolder&fields=id`, {}),
+                call('PATCH', `/drive/v2/files/${file}?removeParents=appDataFolder&fields=id`, {})
             ];
             for (const res of await Promise.all(v2Moves)) {
                 expectError(res, 403, 'forbidden', NOT_SUPPORTED_V2, 'appfolder');
@@ -442,6 +465,146 @@ describe('appDataFolder', () => {
             const created = await batch(part('POST /drive/v3/files?fields=id,spaces', 'Content-Type: application/json\r\n',
                 JSON.stringify({ name: random(), parents: ['appDataFolder'] })));
             expect(bodies(created)).toEqual([{ id: expect.any(String), spaces: ['appDataFolder'] }]);
+        }, LONG);
+    });
+    /**
+     * Needs tokens of the same OAuth client with only drive.file (GDRIVE_TOKEN_DRIVE_FILE) and with only
+     * drive.appdata (GDRIVE_TOKEN_APPDATA_ONLY) for the real API. The mock has default tokens with these scopes.
+     */
+    const isReal = process.env.TEST_TARGET === 'real';
+    const DRIVE_FILE_TOKEN = isReal ? process.env.GDRIVE_TOKEN_DRIVE_FILE : 'drive-file-token';
+    const APP_DATA_TOKEN = isReal ? process.env.GDRIVE_TOKEN_APPDATA_ONLY : 'app-data-token';
+    describe.skipIf(!DRIVE_FILE_TOKEN || !APP_DATA_TOKEN)('scopes', () => {
+        const as = (token: string | undefined) => ({ Authorization: `Bearer ${token}` });
+        const NOT_ALLOWED = 'The granted scopes do not allow use of the Application Data folder.';
+        const NOT_ALLOWED_V2 = 'The current scope does not allow use of the appdata folder';
+        const appIdMessage = /^The (authenticated )?user has not granted the app \d+ write access to the file /;
+
+        it('drive.file can not use the appDataFolder', async () => {
+            const token = as(DRIVE_FILE_TOKEN);
+            expectError(await call('GET', '/drive/v3/files/appDataFolder', undefined, token), 403, 'insufficientScopes', NOT_ALLOWED);
+            expectError(await call('GET', `/drive/v3/files/${appDataId}`, undefined, token), 403, 'insufficientScopes', NOT_ALLOWED);
+            expectError(await call('GET', '/drive/v2/files/appDataFolder', undefined, token), 403, 'forbidden', NOT_ALLOWED_V2, 'scopes.appfolder');
+            expectError(await call('PATCH', '/drive/v2/files/appDataFolder?fields=id', {}, token), 403, 'forbidden', 'File not mutable', 'file.immutable');
+            // Only deleting does not find the folder
+            expectError(await call('DELETE', '/drive/v3/files/appDataFolder', undefined, token), 404, 'notFound', `File not found: ${appDataId}.`, 'fileId');
+
+            expectError(await call('POST', '/drive/v3/files', { name: random(), parents: ['appDataFolder'] }, token), 403, 'insufficientScopes', NOT_ALLOWED);
+            expectError(await call('POST', '/drive/v2/files', { title: random(), parents: [{ id: 'appDataFolder' }] }, token),
+                403, 'forbidden', NOT_ALLOWED_V2, 'scopes.appfolder');
+            const driveFile = await createInDrive();
+            expectError(await call('POST', `/drive/v3/files/${driveFile}/copy`, { parents: ['appDataFolder'] }, token), 403, 'insufficientScopes', NOT_ALLOWED);
+            // A resumable upload checks the scopes at the end
+            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable', { name: random(), parents: ['appDataFolder'] }, token);
+            expect(start.status).toBe(200);
+            const end = await call('PUT', start.headers.get('location')!, 'abc', { Authorization: '', 'Content-Type': 'text/plain' });
+            expectError(end, 403, 'insufficientScopes', NOT_ALLOWED);
+
+            expect((await call('GET', '/drive/v3/files/generateIds?count=1&space=appDataFolder&fields=space', undefined, token)).json).toEqual({ space: 'appDataFolder' });
+            const created = await call('POST', '/drive/v3/files?fields=spaces', { name: random(), parents: [config.testFolderId] }, token);
+            expect(created.json).toEqual({ spaces: ['drive'] });
+            expect((await call('PATCH', `/drive/v3/files/${driveFile}?fields=id`, { description: 'x' }, token)).status).toBe(200);
+        }, LONG);
+
+        it('drive.file does not find the files of the appDataFolder', async () => {
+            const token = as(DRIVE_FILE_TOKEN);
+            const file = await create();
+            const notFound = (res: Result, version = 'v3') => version === 'v3'
+                ? expectError(res, 404, 'notFound', `File not found: ${file}.`, 'fileId')
+                : expectError(res, 404, 'notFound', `File not found: ${file}`, 'file');
+            notFound(await call('GET', `/drive/v3/files/${file}`, undefined, token));
+            notFound(await call('GET', `/drive/v3/files/${file}?alt=media`, undefined, token));
+            notFound(await call('POST', `/drive/v3/files/${file}/copy`, {}, token));
+            notFound(await call('GET', `/drive/v2/files/${file}`, undefined, token), 'v2');
+            notFound(await call('PUT', `/upload/drive/v2/files/${file}?uploadType=media`, 'abc', { ...token, 'Content-Type': 'text/plain' }), 'v2');
+            const patch = await call('PATCH', `/drive/v3/files/${file}`, { trashed: true }, token);
+            expectError(patch, 403, 'appNotAuthorizedToFile', undefined, 'Authorization');
+            expect(patch.json.error.message).toMatch(appIdMessage);
+            const patchV2 = await call('PATCH', `/drive/v2/files/${file}`, { description: 'x' }, token);
+            expectError(patchV2, 403, 'fileAccess', undefined, 'Authorization');
+            expect(patchV2.json.error.message).toMatch(appIdMessage);
+            notFound(await call('DELETE', `/drive/v3/files/${file}`, undefined, token));
+            expect(await get(file, 'trashed')).toEqual({ trashed: false });
+        }, LONG);
+
+        it('drive.file can not list the appDataFolder', async () => {
+            const token = as(DRIVE_FILE_TOKEN);
+            const file = await create();
+            const driveFile = await createInDrive();
+            const withToken = (path: string) => call('GET', path, undefined, token);
+            const inAlias = encodeURIComponent("'appDataFolder' in parents");
+            for (const spaces of ['appDataFolder', 'drive,appDataFolder', 'photos']) {
+                expectError(await withToken(`/drive/v3/files?spaces=${spaces}`), 403, 'insufficientScopes', SCOPES_OF_SPACES, 'spaces');
+            }
+            expectError(await withToken(`/drive/v2/files?spaces=appDataFolder&q=${inAlias}`), 403, 'forbidden', SCOPES_OF_SPACES, 'spaces');
+            expectError(await withToken('/drive/v3/files?spaces=foo'), 400, 'invalid', 'Invalid Value', 'space');
+            expect(ids(await withToken(`/drive/v3/files?q=${inAlias}`))).toEqual([]);
+            expect(ids(await withToken(`/drive/v2/files?q=${inAlias}`))).toEqual([]);
+            const inFolder = ids(await withToken(`/drive/v2/files?q=${encodeURIComponent(`'${config.testFolderId}' in parents`)}&maxResults=1000`));
+            expect(inFolder).toContain(driveFile);
+            expect(inFolder).not.toContain(file);
+
+            const token2 = (await call('GET', '/drive/v3/changes/startPageToken')).json.startPageToken;
+            expectError(await withToken(`/drive/v3/changes?pageToken=${token2}&spaces=appDataFolder`), 403, 'insufficientScopes', SCOPES_OF_SPACES, 'spaces');
+            expectError(await withToken(`/drive/v2/changes?pageToken=${token2}&spaces=appDataFolder`), 403, 'forbidden', SCOPES_OF_SPACES, 'spaces');
+            expect((await withToken(`/drive/v3/changes?pageToken=${token2}`)).status).toBe(200);
+            expect((await withToken(`/drive/v2/changes?pageToken=${token2}`)).status).toBe(200);
+        }, LONG);
+
+        it('drive.appdata can only use the appDataFolder', async () => {
+            const token = as(APP_DATA_TOKEN);
+            expect((await call('GET', '/drive/v3/files/appDataFolder?fields=id', undefined, token)).json).toEqual({ id: appDataId });
+            expect((await call('GET', '/drive/v2/files/appDataFolder?fields=id', undefined, token)).json).toEqual({ id: appDataId });
+            const created = await call('POST', '/drive/v3/files?fields=id,spaces', { name: random(), parents: ['appDataFolder'] }, token);
+            expect(created.json.spaces).toEqual(['appDataFolder']);
+            const id = created.json.id;
+            expect((await call('POST', '/drive/v2/files?fields=spaces', { title: random(), parents: [{ id: 'appDataFolder' }] }, token)).json)
+                .toEqual({ spaces: ['appDataFolder'] });
+            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable&fields=spaces', { name: random(), parents: ['appDataFolder'] }, token);
+            const end = await call('PUT', start.headers.get('location')!, 'abc', { Authorization: '', 'Content-Type': 'text/plain' });
+            expect(end.json).toEqual({ spaces: ['appDataFolder'] });
+            expect((await call('PATCH', `/drive/v3/files/${id}?fields=trashed`, { trashed: true }, token)).json).toEqual({ trashed: true });
+            expect((await call('POST', `/drive/v3/files/${id}/copy?fields=spaces`, {}, token)).json).toEqual({ spaces: ['appDataFolder'] });
+
+            const PERMISSIONS = 'The user does not have sufficient permissions for this file.';
+            expectError(await call('POST', '/drive/v3/files', { name: random() }, token), 403, 'insufficientFilePermissions', PERMISSIONS);
+            expectError(await call('POST', '/drive/v3/files', { name: random(), parents: [config.testFolderId] }, token), 403, 'insufficientFilePermissions', PERMISSIONS);
+            expectError(await call('POST', '/upload/drive/v3/files?uploadType=media', 'abc', { ...token, 'Content-Type': 'text/plain' }),
+                403, 'insufficientFilePermissions', PERMISSIONS);
+            expectError(await call('POST', '/drive/v2/files', { title: random() }, token), 403, 'forbidden', 'Insufficient permissions for this file', 'file.permissions');
+        }, LONG);
+
+        it('drive.appdata does not find the files of the drive space', async () => {
+            const token = as(APP_DATA_TOKEN);
+            const driveFile = await createInDrive();
+            const notFound = (res: Result, id = driveFile) => expectError(res, 404, 'notFound', `File not found: ${id}.`, 'fileId');
+            notFound(await call('GET', `/drive/v3/files/${driveFile}`, undefined, token));
+            notFound(await call('GET', `/drive/v3/files/${driveFile}?alt=media`, undefined, token));
+            notFound(await call('POST', `/drive/v3/files/${driveFile}/copy`, {}, token));
+            notFound(await call('GET', `/drive/v3/files/${config.testFolderId}`, undefined, token), config.testFolderId);
+            expectError(await call('GET', `/drive/v2/files/${driveFile}`, undefined, token), 404, 'notFound', `File not found: ${driveFile}`, 'file');
+            expectError(await call('PATCH', `/drive/v3/files/${driveFile}`, { description: 'x' }, token), 403, 'appNotAuthorizedToFile', undefined, 'Authorization');
+            expectError(await call('PATCH', `/drive/v2/files/${driveFile}`, { description: 'x' }, token), 403, 'fileAccess', undefined, 'Authorization');
+        }, LONG);
+
+        it('drive.appdata can only list the appDataFolder', async () => {
+            const token = as(APP_DATA_TOKEN);
+            const file = await create();
+            const withToken = (path: string) => call('GET', path, undefined, token);
+            for (const params of ['', '?spaces=drive', '?spaces=drive,appDataFolder', `?q=${encodeURIComponent("name = 'x'")}`]) {
+                expectError(await withToken(`/drive/v3/files${params}`), 403, 'insufficientScopes', SCOPES_OF_SPACES, 'spaces');
+            }
+            expect(ids(await withToken('/drive/v3/files?spaces=appDataFolder&pageSize=1000'))).toContain(file);
+            expect(ids(await withToken('/drive/v2/files?maxResults=1000'))).toContain(file);
+            expect(ids(await withToken(`/drive/v2/files?q=${encodeURIComponent(`'${config.testFolderId}' in parents`)}`))).toEqual([]);
+
+            const pageToken = (await withToken('/drive/v3/changes/startPageToken')).json.startPageToken;
+            expect(pageToken).toEqual(expect.any(String));
+            for (const params of ['', '&spaces=drive']) {
+                expectError(await withToken(`/drive/v3/changes?pageToken=${pageToken}${params}`), 403, 'insufficientScopes', SCOPES_OF_SPACES, 'spaces');
+            }
+            expect((await withToken(`/drive/v3/changes?pageToken=${pageToken}&spaces=appDataFolder`)).status).toBe(200);
+            expect((await withToken(`/drive/v2/changes?pageToken=${pageToken}`)).status).toBe(200);
         }, LONG);
     });
 });

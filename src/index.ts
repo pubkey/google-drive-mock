@@ -7,18 +7,22 @@ import { createV2Router } from './routes/v2';
 import { createV3Router } from './routes/v3';
 import { simulateDelay } from './simulate-delay';
 import { driveStore } from './store';
+import { DEFAULT_TOKENS, parseScopes, runWithScopes } from './scopes';
 import { AppConfig } from './types';
 import { handleResumableSession, handleUploadPreflight, isResumableSession } from './uploads';
 
-const VALID_TOKENS = ['valid-token', 'another-valid-token'];
-
-function checkAuthorization(req: Request, res: Response, next: NextFunction) {
-    // 'Bearer' is case-sensitive, everything else is handled like a missing token
-    const match = /^Bearer (\S+)$/.exec(req.get('authorization') || '');
-    if (!match) throw missingCredentials(req.method);
-    if (!VALID_TOKENS.includes(match[1])) throw invalidCredentials();
-    next();
-}
+const createAuthorization = (config: AppConfig) => {
+    const tokens = config.tokens
+        ? Object.fromEntries(Object.entries(config.tokens).map(([token, scopes]) => [token, parseScopes(scopes)]))
+        : DEFAULT_TOKENS;
+    return (req: Request, res: Response, next: NextFunction) => {
+        // 'Bearer' is case-sensitive, everything else is handled like a missing token
+        const match = /^Bearer (\S+)$/.exec(req.get('authorization') || '');
+        if (!match) throw missingCredentials(req.method);
+        if (!Object.prototype.hasOwnProperty.call(tokens, match[1])) throw invalidCredentials();
+        runWithScopes(tokens[match[1]], next);
+    };
+};
 
 function handleError(error: unknown, req: Request, res: Response, next: NextFunction) {
     if (isBatchError(error)) {
@@ -72,7 +76,7 @@ const createApi = (config: AppConfig) => {
     api.post('/batch/drive/v3', createBatchHandler(api, 'v3'));
     api.post('/batch/drive/v2', createBatchHandler(api, 'v2'));
 
-    api.use(['/drive', '/upload', '/download'], checkAuthorization);
+    api.use(['/drive', '/upload', '/download'], createAuthorization(config));
     api.use(createV3Router(config));
     api.use(createV2Router(config));
     api.use(sendUnknownRoute);

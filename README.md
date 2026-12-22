@@ -77,7 +77,25 @@ The mock supports the [application data folder](https://developers.google.com/wo
 - `files.list` and `changes.list` accept the `spaces` parameter. Without it, v3 searches only the `drive` space and v2 searches all spaces, so a v3 search for `'appDataFolder' in parents` needs `spaces=appDataFolder`.
 - IDs of `generateIds` with `space=appDataFolder` can only be used for files in the appDataFolder, other IDs only for files in the drive space.
 
-The mock does not know OAuth scopes, every token has full access. On the real API a token without the scope `drive.appdata` gets a 403 `insufficientScopes` for the appDataFolder and for `spaces=appDataFolder`, and does not find the files in it. A token with only `drive.appdata` can not use the drive space. `spaces=photos` is answered with the 403 that the real API sent to a token with `drive.file` and `drive.appdata`; other scopes were not measured.
+### Tokens and scopes
+
+The mock accepts these tokens:
+
+| Token | Scopes |
+| --- | --- |
+| `valid-token`, `another-valid-token` | `drive.file` and `drive.appdata` |
+| `drive-file-token` | `drive.file` |
+| `app-data-token` | `drive.appdata` |
+
+Other tokens can be set with the `tokens` option, which replaces the default ones:
+
+```typescript
+const server = startServer(3000, 'localhost', {
+    tokens: { 'my-token': ['https://www.googleapis.com/auth/drive.appdata'] }
+});
+```
+
+Like on the real API, a token without `drive.appdata` can not use the appDataFolder or `spaces=appDataFolder` and does not find the files in it, and a token with only `drive.appdata` can not use the drive space. The mock has only one app, so `drive.file` gives access to all files of the drive space. Other scopes like `drive` are not supported. In error messages, the ID of the app is `000000000000`.
 
 ## Tech
 
@@ -109,7 +127,7 @@ To run tests against the real Google Drive API instead of the mock:
 
 ### Comparing the mock with the real API
 
-`npm run compare` sends the same requests (about 560) to the mock and to the real API, once from Node.js and once from Chromium, and writes every difference to the git-ignored folder `compare-results/`. It needs a `GDRIVE_TOKEN` with the scopes `drive.file` and `drive.appdata` and creates all files inside of one folder that is deleted at the end; the files in the appDataFolder are deleted one by one. To also compare the errors of other scopes, add tokens of the same OAuth client with only `drive.file` (`GDRIVE_TOKEN_DRIVE_FILE`) or only `drive.appdata` (`GDRIVE_TOKEN_APPDATA_ONLY`). The scope can be chosen in `npm run example:login`. Use `npm run compare -- --only=search,batch` to run only some sections.
+`npm run compare` sends the same requests (about 560) to the mock and to the real API, once from Node.js and once from Chromium, and writes every difference to the git-ignored folder `compare-results/`. It needs a `GDRIVE_TOKEN` with the scopes `drive.file` and `drive.appdata` and creates all files inside of one folder that is deleted at the end; the files in the appDataFolder are deleted one by one. To also compare the errors of other scopes, add tokens of the same OAuth client with only `drive.file` (`GDRIVE_TOKEN_DRIVE_FILE`) and only `drive.appdata` (`GDRIVE_TOKEN_APPDATA_ONLY`); the tests in `test/app_data_folder.test.ts` use them too and skip the scope tests on the real API without them. The scope can be chosen in `npm run example:login`. Use `npm run compare -- --only=search,batch` to run only some sections.
 
 ## Contributing
 

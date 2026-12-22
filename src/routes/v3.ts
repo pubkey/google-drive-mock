@@ -7,6 +7,7 @@ import { getFileOrThrow, parseGeneratedIdsSpace, parseSpaces, propagationDelays 
 import { toV3File, userV3 } from '../resources';
 import { driveStore } from '../store';
 import { AppConfig } from '../types';
+import { checkCreateInSpace } from '../scopes';
 import { handleUpload, sendFile, sendMedia } from '../uploads';
 
 const VERSION: ApiVersion = 'v3';
@@ -81,7 +82,12 @@ export const createV3Router = (config: AppConfig) => {
 
     app.post('/drive/v3/files/:fileId/copy', validate('file'), (req, res) => {
         const file = getFile(req);
-        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        if (driveStore.isAppDataFolder(file.id)) {
+            throw new ApiError(403, 'This file cannot be copied by the user.', 'cannotCopyFile');
+        }
+        // Without parents, the copy is in the folder of the file
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION, false);
+        checkCreateInSpace(driveStore.getSpaceOfFolder((metadata.parents || file.parents)[0] || driveStore.rootId), VERSION);
         sendFile(req, res, VERSION, driveStore.createFile({
             name: file.name,
             parents: file.parents,
