@@ -6,13 +6,14 @@ import { NextFunction, Request, Response } from 'express';
 type Times = [number, number, number];
 
 /**
- * Measured once against the real Google Drive API (2026-12-18, from a single location,
+ * Measured once against the real Google Drive API (2026-12-18 and 2026-12-21, from a single location,
  * small files, 12 to 48 requests per operation) on an already open connection.
  * The times include a network round trip of about 25ms.
  */
 const TIMES = {
     preflight: [133, 145, 231],
     invalidToken: [48, 52, 62],
+    invalidRequest: [175, 210, 307],
     notFound: [206, 239, 321],
     preconditionFailed: [270, 307, 363],
 
@@ -36,6 +37,9 @@ const TIMES = {
     delete: [463, 583, 738],
     uploadCreate: [1111, 1246, 1382],
     uploadUpdate: [1131, 1270, 1432],
+    resumableStart: [446, 530, 700],
+    resumableStatus: [22, 26, 357],
+    resumableUpload: [877, 936, 1055],
     copy: [844, 967, 1741],
     touch: [521, 598, 664],
     trash: [586, 664, 821],
@@ -46,6 +50,12 @@ const TIMES = {
     batchUpdate: [530, 557, 654],
     batchDelete: [521, 553, 568]
 } satisfies Record<string, Times>;
+
+/**
+ * How long it takes until the files inside of a trashed, untrashed or deleted folder
+ * are also changed (measured 2026-12-21, 3 to 4 times each).
+ */
+export const PROPAGATION_TIMES = { trash: 1880, untrash: 2275, delete: 730 };
 
 type Operation = keyof typeof TIMES;
 
@@ -71,15 +81,20 @@ function randomTime([p10, p50, p90]: Times): number {
         : p50 + (p90 - p50) * (random - 1);
 }
 
-function getOperation(method: string, path: string, isDownload: boolean): Operation | undefined {
+function getOperation({ method, path, query, headers }: Request): Operation | undefined {
     if (method === 'OPTIONS') return 'preflight';
+    if (query.upload_id !== undefined) {
+        return /^bytes \*/.test(headers['content-range'] || '') ? 'resumableStatus' : 'resumableUpload';
+    }
+    if (query.uploadType === 'resumable') return 'resumableStart';
+    const isDownload = query.alt === 'media';
 
-    const match = path.match(/^(\/upload)?\/drive\/(v[23])\/(.+?)\/?$/);
+    const match = path.match(/^(\/upload|\/download)?\/drive\/(v[23])\/(.+?)\/?$/);
     if (!match) return undefined;
     const isV2 = match[2] === 'v2';
     const [resource, id, action] = match[3].split('/');
 
-    if (match[1]) return id ? 'uploadUpdate' : 'uploadCreate';
+    if (match[1] === '/upload') return id ? 'uploadUpdate' : 'uploadCreate';
     if (resource === 'about') return isV2 ? 'aboutV2' : 'about';
     if (resource === 'changes') {
         if (id === 'startPageToken') return 'startPageToken';
@@ -113,6 +128,8 @@ function getDelay(req: Request, res: Response, operation: Operation | undefined)
 
     if (!operation) return 0;
     switch (res.statusCode) {
+        case 400:
+            return randomTime(TIMES.invalidRequest);
         case 401:
         case 403:
             return randomTime(TIMES.invalidToken);
@@ -131,7 +148,7 @@ function getDelay(req: Request, res: Response, operation: Operation | undefined)
  * because the time also depends on the result.
  */
 export function simulateDelay(req: Request, res: Response, next: NextFunction) {
-    const operation = getOperation(req.method, req.path, req.query.alt === 'media');
+    const operation = getOperation(req);
     const originalEnd = res.end as (...args: unknown[]) => Response;
     res.end = ((...args: unknown[]) => {
         setTimeout(() => originalEnd.apply(res, args), getDelay(req, res, operation));

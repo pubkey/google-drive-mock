@@ -1,30 +1,100 @@
-import express, { Request } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
-import { driveStore } from './store';
-import { handleBatchRequest } from './batch';
+import { createBatchHandler, isBatchError } from './batch';
+import { ApiError, PlainTextError, invalidCredentials, missingCredentials, sendError, sendJson } from './errors';
+import { setCorsAndCacheHeaders } from './headers';
 import { createV2Router } from './routes/v2';
 import { createV3Router } from './routes/v3';
-import { sendInvalidCredentials, sendMissingCredentials, setCorsAndCacheHeaders } from './responses';
 import { simulateDelay } from './simulate-delay';
+import { driveStore } from './store';
 import { AppConfig } from './types';
+import { handleResumableSession, handleUploadPreflight, isResumableSession } from './uploads';
+
+const VALID_TOKENS = ['valid-token', 'another-valid-token'];
+
+function checkAuthorization(req: Request, res: Response, next: NextFunction) {
+    // 'Bearer' is case-sensitive, everything else is handled like a missing token
+    const match = /^Bearer (\S+)$/.exec(req.get('authorization') || '');
+    if (!match) throw missingCredentials(req.method);
+    if (!VALID_TOKENS.includes(match[1])) throw invalidCredentials();
+    next();
+}
+
+function handleError(error: unknown, req: Request, res: Response, next: NextFunction) {
+    if (isBatchError(error)) {
+        res.locals.cache = 'none';
+        sendJson(res.status(error.code), [error.body]);
+    } else if (error instanceof ApiError || error instanceof PlainTextError) {
+        sendError(res, error);
+    } else {
+        next(error);
+    }
+}
+
+/**
+ * The real API has no CORS headers here, so in browsers the request fails without a status.
+ */
+function sendUnknownRoute(req: Request, res: Response) {
+    res.removeHeader('Access-Control-Allow-Origin');
+    res.locals.isUnknownRoute = true;
+    res.locals.cache = 'none';
+    res.status(404).type('text/html').send('<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)!!1</title>');
+}
+
+/**
+ * The API without everything that is network related. It is also used to run the parts of a batch.
+ */
+const createApi = (config: AppConfig) => {
+    const api = express();
+    api.set('etag', false); // Disable default ETag generation to match Real API behavior
+    api.use((req, res, next) => {
+        req.ifNoneMatch = req.get('if-none-match');
+        delete req.headers['if-none-match'];
+        next();
+    });
+    api.use(express.raw({
+        type: () => true,
+        limit: Infinity,
+        verify: (req: Request, res, buf) => {
+            req.rawBody = buf;
+        }
+    }));
+
+    // The location of a resumable upload contains everything that is needed, also the authorization
+    api.all(['/upload/drive/:version/files', '/upload/drive/:version/files/:fileId'], (req, res, next) => {
+        if (isResumableSession(req)) {
+            handleResumableSession(req, res, config.apiEndpoint);
+        } else {
+            next();
+        }
+    });
+    // Must be before the authorization, because only the parts of the batch are checked
+    api.post('/batch/drive/v3', createBatchHandler(api, 'v3'));
+    api.post('/batch/drive/v2', createBatchHandler(api, 'v2'));
+
+    api.use(['/drive', '/upload', '/download'], checkAuthorization);
+    api.use(createV3Router(config));
+    api.use(createV2Router(config));
+    api.use(sendUnknownRoute);
+    api.use(handleError);
+    return api;
+};
 
 const createApp = (config: AppConfig = {}) => {
-    // If apiEndpoint is not provided, default to localhost or empty (relative)
-    if (!config.apiEndpoint) {
-        config.apiEndpoint = "";
-    }
-
     const app = express();
+    app.set('etag', false);
     if (config.simulateDelay) {
         // Must run before cors() to also delay the preflight requests
         app.use(simulateDelay);
     }
-    app.use(cors());
-    app.use((req, res, next) => {
-        setCorsAndCacheHeaders(res);
-        next();
-    });
-    app.set('etag', false); // Disable default ETag generation to match Real API behavior
+    app.use('/upload', (req, res, next) => req.method === 'OPTIONS' ? handleUploadPreflight(req, res, next) : next());
+    app.use(cors({
+        origin: true,
+        methods: 'DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT',
+        maxAge: 3600,
+        optionsSuccessStatus: 200
+    }));
+    app.use(setCorsAndCacheHeaders);
 
     // Random delay to simulate real-world network latency (0-20ms)
     app.use(async (req, res, next) => {
@@ -41,32 +111,14 @@ const createApp = (config: AppConfig = {}) => {
         }
 
         if (config.serverLagAfter && config.serverLagAfter > 0) {
-            const originalSend = res.send;
-            res.send = function (...args) {
-                setTimeout(() => {
-                    originalSend.apply(res, args);
-                }, config.serverLagAfter);
+            const originalEnd = res.end as (...args: unknown[]) => Response;
+            res.end = ((...args: unknown[]) => {
+                setTimeout(() => originalEnd.apply(res, args), config.serverLagAfter);
                 return res;
-            };
+            }) as typeof res.end;
         }
         next();
     });
-
-    app.use(express.json({
-        verify: (req: Request, res, buf) => {
-            req.rawBody = buf;
-        }
-    }));
-    app.use(express.text({
-        type: ['multipart/mixed', 'multipart/related', 'text/*', 'application/xml'],
-        verify: (req: Request, res, buf) => {
-            req.rawBody = buf;
-        }
-    }));
-
-    // Batch Route
-    app.post('/batch', handleBatchRequest);
-    app.post('/batch/drive/v3', handleBatchRequest);
 
     // Debug Route (for testing)
     app.post('/debug/clear', (req, res) => {
@@ -79,29 +131,7 @@ const createApp = (config: AppConfig = {}) => {
         res.status(200).send('OK');
     });
 
-    // Auth Middleware
-    const validTokens = ['valid-token', 'another-valid-token'];
-    app.use((req, res, next) => {
-        const authHeaderVal = req.headers.authorization;
-        const authHeader = Array.isArray(authHeaderVal) ? authHeaderVal[0] : authHeaderVal;
-
-        if (!authHeader) {
-            sendMissingCredentials(res);
-            return;
-        }
-
-        const token = authHeader.split(' ')[1];
-        if (!validTokens.includes(token)) {
-            sendInvalidCredentials(res);
-            return;
-        }
-        next();
-    });
-
-    // Mount Routers
-    app.use(createV3Router());
-    app.use(createV2Router(config));
-
+    app.use(createApi(config));
     return app;
 };
 

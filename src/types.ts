@@ -15,6 +15,8 @@ declare global {
     namespace Express {
         interface Request {
             rawBody?: Buffer;
+            /** The If-None-Match header, which is hidden from express because it would also accept weak etags */
+            ifNoneMatch?: string;
         }
     }
 }

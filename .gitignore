@@ -7,3 +7,4 @@ dist
 coverage
 test/__screenshots__/
 output.txt
+compare-results/

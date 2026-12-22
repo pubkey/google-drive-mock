@@ -1,622 +1,132 @@
-import express, { Request, Response } from 'express';
-import { driveStore } from '../store';
-import { applyFields, toV3File } from '../mappers';
-import { equalsIgnoreCase, getInsideLiteral, unescapeLiteral } from '../query-literal';
-import { sendFileNotFoundV3, sendMedia } from '../responses';
+import express, { Request } from 'express';
+import { ApiError, ApiVersion, invalidParameter, requiredParameter } from '../errors';
+import { ResourceKind, sendResource, validateFields } from '../fields';
+import { findFiles, parseInteger } from '../list';
+import { parseCreateMetadata, getMimeTypeByName, parseJsonBody, parseUpdateMetadata } from '../metadata';
+import { getFileOrThrow, propagationDelays } from './common';
+import { toV3File, userV3 } from '../resources';
+import { driveStore, generateDriveFileId } from '../store';
+import { AppConfig } from '../types';
+import { handleUpload, sendFile, sendMedia } from '../uploads';
 
-export const createV3Router = () => {
+const VERSION: ApiVersion = 'v3';
+
+export const createV3Router = (config: AppConfig) => {
     const app = express.Router();
+    const delays = propagationDelays(config);
+    const getFile = (req: Request) => getFileOrThrow(req, VERSION);
+    const validate = (kind: ResourceKind): express.RequestHandler => (req, res, next) => {
+        validateFields(req, VERSION, kind);
+        next();
+    };
 
-    // About
-    app.get('/drive/v3/about', (req: Request, res: Response) => {
-        const about = driveStore.getAbout();
-        res.json({
-            kind: "drive#about",
-            ...about
+    app.get('/drive/v3/about', (req, res) => {
+        if (!req.query.fields) {
+            throw requiredParameter('fields', "The 'fields' parameter is required for this method.");
+        }
+        sendResource(req, res, VERSION, 'other', {
+            kind: 'drive#about',
+            user: userV3(),
+            storageQuota: { limit: '10000000000', usage: '0', usageInDrive: '0', usageInDriveTrash: '0' }
         });
     });
 
-    // Files: List
-    app.get('/drive/v3/files', (req: Request, res: Response) => {
-        let files = driveStore.listFiles();
-        const q = req.query.q as string;
-        const orderBy = req.query.orderBy as string;
-
-        if (q) {
-            // Enhanced query parser for Mock
-            // Recursive function to handle nested OR/AND logic with parens
-            const evaluateQuery = (queryStr: string, file: any): boolean => { // eslint-disable-line @typescript-eslint/no-explicit-any
-                const str = queryStr.trim();
-                if (!str) return true;
-                const insideLiteral = getInsideLiteral(str);
-
-                // 1. Strip outer parentheses if they wrap the ENTIRE string
-                // Need to match opening/closing count to ensure we don't strip (A) or (B) -> A) or (B
-                if (str.startsWith('(') && str.endsWith(')')) {
-                    let depth = 0;
-                    let wrapped = true;
-                    // Check if the first open paren closes at the very end
-                    for (let i = 0; i < str.length; i++) {
-                        if (insideLiteral[i]) continue;
-                        if (str[i] === '(') depth++;
-                        else if (str[i] === ')') depth--;
-
-                        // If depth hits 0 before the end, it's not fully wrapped
-                        if (depth === 0 && i < str.length - 1) {
-                            wrapped = false;
-                            break;
-                        }
-                    }
-                    if (wrapped) {
-                        return evaluateQuery(str.substring(1, str.length - 1), file);
-                    }
-                }
-
-                // 2. Find split point for ' or ' (ignoring parens)
-                // OR has lower precedence than AND, so we split by OR first
-                // A or B and C -> A or (B and C)
-                let depth = 0;
-                let splitIndex = -1;
-                // Scan for ' or ' at depth 0
-                // Note: regex split doesn't give index easily with parens respecting.
-                // Manual scan.
-                const lower = str.toLowerCase();
-                for (let i = 0; i < str.length; i++) {
-                    if (insideLiteral[i]) continue;
-                    if (str[i] === '(') depth++;
-                    else if (str[i] === ')') depth--;
-                    else if (depth === 0 && lower.startsWith(' or ', i)) {
-                        splitIndex = i;
-                        break; // Left-associative or just find first split
-                    }
-                }
-
-                if (splitIndex !== -1) {
-                    const left = str.substring(0, splitIndex);
-                    const right = str.substring(splitIndex + 4);
-                    return evaluateQuery(left, file) || evaluateQuery(right, file);
-                }
-
-                // 3. Find split point for ' and '
-                depth = 0;
-                splitIndex = -1;
-                for (let i = 0; i < str.length; i++) {
-                    if (insideLiteral[i]) continue;
-                    if (str[i] === '(') depth++;
-                    else if (str[i] === ')') depth--;
-                    else if (depth === 0 && lower.startsWith(' and ', i)) {
-                        splitIndex = i;
-                        break;
-                    }
-                }
-
-                if (splitIndex !== -1) {
-                    const left = str.substring(0, splitIndex);
-                    const right = str.substring(splitIndex + 5);
-                    return evaluateQuery(left, file) && evaluateQuery(right, file);
-                }
-
-                // 4. Leaf condition
-                const part = str;
-                // name = '...'
-                if (part.startsWith("name = '")) {
-                    const finalName = unescapeLiteral(part.match(/name = '(.*)'/)?.[1]);
-                    return equalsIgnoreCase(file.name, finalName);
-                }
-                if (part.startsWith("name != '")) {
-                    const finalName = unescapeLiteral(part.match(/name != '(.*)'/)?.[1]);
-                    return !equalsIgnoreCase(file.name, finalName);
-                }
-                // name contains '...'
-                if (part.startsWith("name contains '")) {
-                    const finalToken = unescapeLiteral(part.match(/name contains '(.*)'/)?.[1]);
-                    return !!(finalToken && file.name?.includes(finalToken));
-                }
-                // 'ID' in parents
-                if (part.includes(" in parents")) {
-                    const parentId = unescapeLiteral(part.match(/'(.*)' in parents/)?.[1]);
-                    return !!(parentId && file.parents?.includes(parentId));
-                }
-                // trashed = ...
-                if (part === "trashed = false") return file.trashed !== true;
-                if (part === "trashed = true") return file.trashed === true;
-
-                // mimeType = '...'
-                if (part.startsWith("mimeType = '")) {
-                    const mime = unescapeLiteral(part.match(/mimeType = '(.*)'/)?.[1]);
-                    return file.mimeType === mime;
-                }
-                if (part.startsWith("mimeType != '")) {
-                    const mime = unescapeLiteral(part.match(/mimeType != '(.*)'/)?.[1]);
-                    return file.mimeType !== mime;
-                }
-
-                // modifiedTime
-                if (part.startsWith("modifiedTime > '")) {
-                    const timeStr = part.match(/modifiedTime > '(.*)'/)?.[1];
-                    return !!(timeStr && new Date(file.modifiedTime) > new Date(timeStr));
-                }
-                if (part.startsWith("modifiedTime < '")) {
-                    const timeStr = part.match(/modifiedTime < '(.*)'/)?.[1];
-                    return !!(timeStr && new Date(file.modifiedTime) < new Date(timeStr));
-                }
-                if (part.startsWith("modifiedTime = '")) {
-                    const timeStr = part.match(/modifiedTime = '(.*)'/)?.[1];
-                    return !!(timeStr && new Date(file.modifiedTime).toISOString() === new Date(timeStr).toISOString());
-                }
-                if (part.startsWith("modifiedTime >= '")) {
-                    const timeStr = part.match(/modifiedTime >= '(.*)'/)?.[1];
-                    return !!(timeStr && new Date(file.modifiedTime) >= new Date(timeStr));
-                }
-
-                // Fallback / Unknown
-                return true;
-            };
-
-            files = files.filter(file => evaluateQuery(q, file));
-        }
-
-        // Sorting (orderBy)
-        if (orderBy) {
-            const sortKeys = orderBy.split(',').map(k => k.trim());
-
-            files.sort((a, b) => {
-                for (const keyDef of sortKeys) {
-                    const [key, direction] = keyDef.split(' ');
-                    const dir = direction || 'asc';
-
-                    // Handle special virtual key 'folder'
-                    if (key === 'folder') {
-                        const aIsFolder = a.mimeType === 'application/vnd.google-apps.folder';
-                        const bIsFolder = b.mimeType === 'application/vnd.google-apps.folder';
-                        if (aIsFolder !== bIsFolder) {
-                            const valA = aIsFolder ? 0 : 1;
-                            const valB = bIsFolder ? 0 : 1;
-                            if (valA !== valB) return dir === 'desc' ? valB - valA : valA - valB;
-                        }
-                        continue;
-                    }
-
-                    const valA = a[key] as string | number | undefined;
-                    const valB = b[key] as string | number | undefined;
-
-                    if (valA === undefined || valB === undefined) return 0;
-
-                    if (valA < valB) return dir === 'desc' ? 1 : -1;
-                    if (valA > valB) return dir === 'desc' ? -1 : 1;
-                }
-                return 0;
-            });
-        }
-
-        // Pagination
-        const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : 100; // Default 100
-        let skip = 0;
-        if (req.query.pageToken) {
-            try {
-                const tokenJson = Buffer.from(req.query.pageToken as string, 'base64').toString('utf-8');
-                const tokenData = JSON.parse(tokenJson);
-                if (typeof tokenData.skip === 'number') {
-                    skip = tokenData.skip;
-                }
-            } catch {
-                // Ignore invalid token, start from 0
-            }
-        }
-
-        const totalFiles = files.length;
-        const resultFiles = files.slice(skip, skip + pageSize).map(toV3File);
-
-        let nextPageToken: string | undefined;
-        if (skip + pageSize < totalFiles) {
-            const nextSkip = skip + pageSize;
-            nextPageToken = Buffer.from(JSON.stringify({ skip: nextSkip })).toString('base64');
-        }
-
-        const response: Record<string, unknown> = {
-            kind: "drive#fileList",
+    app.get('/drive/v3/files', validate('fileList'), (req, res) => {
+        const { files, nextPageToken } = findFiles(req, VERSION);
+        sendResource(req, res, VERSION, 'fileList', {
+            kind: 'drive#fileList',
             incompleteSearch: false,
-            files: resultFiles,
+            files: files.map(toV3File),
             nextPageToken
-        };
-
-        const fields = req.query.fields as string;
-        if (fields && (fields.includes('etag') || fields.includes('kind,etag'))) {
-            res.status(400).json({
-                error: {
-                    code: 400,
-                    message: "Invalid field selection etag",
-                    errors: [{
-                        message: "Invalid field selection etag",
-                        domain: "global",
-                        reason: "invalidParameter",
-                        location: "fields",
-                        locationType: "parameter"
-                    }]
-                }
-            });
-            return;
-        }
-
-        if (fields) {
-            res.json(applyFields(response, fields));
-        } else {
-            res.json(response);
-        }
-    });
-
-    // Changes: Get Start Page Token
-    app.get('/drive/v3/changes/startPageToken', (req: Request, res: Response) => {
-        const token = driveStore.getStartPageToken();
-        res.json({
-            kind: "drive#startPageToken",
-            startPageToken: token
         });
     });
 
-    // Changes: List
-    app.get('/drive/v3/changes', (req: Request, res: Response) => {
-        const pageToken = req.query.pageToken as string;
-        if (!pageToken) {
-            res.status(400).json({ error: { code: 400, message: "Bad Request: pageToken is required" } });
-            return;
-        }
+    app.post('/drive/v3/files', validate('file'), (req, res) => {
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        metadata.mimeType ||= getMimeTypeByName(metadata.name);
+        sendFile(req, res, VERSION, driveStore.createFile(metadata));
+    });
 
-        const result = driveStore.getChanges(pageToken);
-        const mappedChanges = result.changes.map(c => {
-            if (c.file) {
-                return {
-                    ...c,
-                    file: toV3File(c.file)
-                };
-            }
-            return c;
-        });
-        res.json({
-            kind: "drive#changeList",
-            newStartPageToken: result.newStartPageToken,
-            nextPageToken: result.nextPageToken,
-            changes: mappedChanges
+    // Must come before /:fileId
+    app.get('/drive/v3/files/generateIds', (req, res) => {
+        const count = parseInteger(req.query.count, 'count') ?? 10;
+        sendResource(req, res, VERSION, 'other', {
+            kind: 'drive#generatedIds',
+            space: req.query.space || 'drive',
+            ids: Array.from({ length: count }, generateDriveFileId)
         });
     });
 
-    // Upload Files Route
-    app.post('/upload/drive/v3/files', (req: Request, res: Response) => {
-        const uploadType = req.query.uploadType;
-        if (uploadType !== 'multipart' && uploadType !== 'media') {
-            res.status(400).json({ error: { code: 400, message: "Only uploadType=multipart or uploadType=media is supported in this mock route" } });
-            return;
-        }
-
-        if (uploadType === 'media') {
-            // Use rawBody if available to preserve exact content (whitespace, etc.)
-            const content = req.rawBody !== undefined ? req.rawBody : req.body;
-
-            // Handle edge case where express.json() parses empty body as {}
-            // If rawBody is used, this check might need adjustment or be irrelevant if rawBody is buffer
-            if (req.headers['content-length'] === '0' && JSON.stringify(req.body) === '{}' && !req.rawBody) {
-                // Empty body
-            }
-
-            const newFile = driveStore.createFile({
-                name: "Untitled",
-                mimeType: req.headers['content-type'] || "application/octet-stream",
-                parents: [],
-                content: typeof content === 'string' || Buffer.isBuffer(content) ? content : JSON.stringify(content)
-            });
-            res.status(200).json(toV3File(newFile));
-            return;
-        }
-
-        const contentTypeHeader = req.headers['content-type'];
-        const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-
-        if (!contentType || !contentType.includes('multipart/related')) {
-            res.status(400).json({ error: { code: 400, message: "Content-Type must be multipart/related" } });
-            return;
-        }
-
-        const boundaryMatch = contentType.match(/boundary=(.+)/);
-        if (!boundaryMatch) {
-            res.status(400).json({ error: { code: 400, message: "Multipart boundary missing" } });
-            return;
-        }
-        let boundary = boundaryMatch[1];
-        if (boundary.startsWith('"') && boundary.endsWith('"')) {
-            boundary = boundary.substring(1, boundary.length - 1);
-        }
-
-        const rawBody = req.body;
-        if (typeof rawBody !== 'string') {
-            res.status(400).json({ error: { code: 400, message: "Body parsing failed" } });
-            return;
-        }
-
-        const parts = rawBody.split(`--${boundary}`);
-        const validParts = parts.filter(p => p.trim() !== '' && p.trim() !== '--');
-
-        if (validParts.length < 2) {
-            res.status(400).json({ error: { code: 400, message: "Invalid multipart body: expected at least metadata and content" } });
-            return;
-        }
-
-        const parsePart = (rawPart: string) => {
-            const splitIndex = rawPart.indexOf('\r\n\r\n');
-            if (splitIndex === -1) return null;
-            const headers = rawPart.substring(0, splitIndex).trim();
-            const body = rawPart.substring(splitIndex + 4);
-            return {
-                headers,
-                body: body.replace(/\r\n$/, '')
-            };
-        };
-
-        const metadataPart = parsePart(validParts[0]);
-        const contentPart = parsePart(validParts[1]);
-
-        if (!metadataPart || !contentPart) {
-            res.status(400).json({ error: { code: 400, message: "Failed to parse parts" } });
-            return;
-        }
-
-        let metadata;
-        try {
-            metadata = JSON.parse(metadataPart.body);
-        } catch {
-            res.status(400).json({ error: { code: 400, message: "Invalid JSON in metadata part" } });
-            return;
-        }
-
-        let content;
-        try {
-            content = JSON.parse(contentPart.body);
-        } catch {
-            content = contentPart.body;
-        }
-
-        const newFile = driveStore.createFile({
-            ...metadata,
-            content: content
-        });
-
-        res.status(200).json(toV3File(newFile));
-    });
-
-    // Upload Files: Update (PATCH)
-    app.patch('/upload/drive/v3/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-
-        const existingFile = driveStore.getFile(fileId);
-        if (!existingFile) {
-            sendFileNotFoundV3(res, fileId);
-            return;
-        }
-
-        // v3 ignores the If-Match header, the last write wins
-
-        const uploadType = req.query.uploadType as string;
-
-        if (uploadType === 'media') {
-            const rawBody = req.body;
-            // V3 update content via media upload
-            // Use rawBody if available
-            const content = req.rawBody !== undefined ? req.rawBody : rawBody;
-
-            const updatedFile = driveStore.updateFile(fileId, {
-                content: typeof content === 'string' || Buffer.isBuffer(content) ? content : JSON.stringify(content),
-                modifiedTime: new Date().toISOString()
-            });
-            res.status(200).json(toV3File(updatedFile!));
-            return;
-        }
-
-        const contentTypeHeader = req.headers['content-type'];
-        const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-
-        // Check for multipart
-        if (contentType && contentType.includes('multipart/related')) {
-            const boundaryMatch = contentType.match(/boundary=(.+)/);
-            if (!boundaryMatch) {
-                res.status(400).json({ error: { code: 400, message: "Multipart boundary missing" } });
-                return;
-            }
-            let boundary = boundaryMatch[1];
-            if (boundary.startsWith('"') && boundary.endsWith('"')) {
-                boundary = boundary.substring(1, boundary.length - 1);
-            }
-
-            const rawBody = req.body;
-            if (typeof rawBody !== 'string') {
-                res.status(400).json({ error: { code: 400, message: "Body parsing failed" } });
-                return;
-            }
-
-            const parts = rawBody.split(`--${boundary}`);
-            const validParts = parts.filter(p => p.trim() !== '' && p.trim() !== '--');
-
-            if (validParts.length < 2) {
-                res.status(400).json({ error: { code: 400, message: "Invalid multipart body: expected at least metadata and content" } });
-                return;
-            }
-
-            const parsePart = (rawPart: string) => {
-                const splitIndex = rawPart.indexOf('\r\n\r\n');
-                if (splitIndex === -1) return null;
-                const headers = rawPart.substring(0, splitIndex).trim();
-                const body = rawPart.substring(splitIndex + 4);
-                return {
-                    headers,
-                    body: body.replace(/\r\n$/, '') // Remove trailing CRLF from part body
-                };
-            };
-
-            const metadataPart = parsePart(validParts[0]);
-            const contentPart = parsePart(validParts[1]);
-
-            if (!metadataPart || !contentPart) {
-                res.status(400).json({ error: { code: 400, message: "Failed to parse parts" } });
-                return;
-            }
-
-            let metadata;
-            try {
-                metadata = JSON.parse(metadataPart.body);
-            } catch {
-                res.status(400).json({ error: { code: 400, message: "Invalid JSON in metadata part" } });
-                return;
-            }
-
-            let content;
-            try {
-                content = JSON.parse(contentPart.body);
-            } catch {
-                content = contentPart.body;
-            }
-
-            // Perform update
-            const updatedFile = driveStore.updateFile(fileId, {
-                ...metadata,
-                content: content,
-                modifiedTime: new Date().toISOString()
-            });
-
-            res.status(200).json(toV3File(updatedFile!));
-            return;
-        }
-
-        res.status(400).json({ error: { code: 400, message: "Only uploadType=media or multipart/related is supported for V3 PATCH upload" } });
-    });
-
-    // Files: Create (Standard)
-    app.post('/drive/v3/files', (req: Request, res: Response) => {
-        const body = req.body || {};
-        const name = body.name || "Untitled";
-
-        const newFile = driveStore.createFile({
-            ...body,
-            name: name,
-            mimeType: body.mimeType || "application/octet-stream",
-            parents: body.parents || []
-        });
-
-        res.status(200).json(toV3File(newFile));
-    });
-
-    // Files: Get
-    app.get('/drive/v3/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.getFile(fileId);
-
-        if (!file) {
-            sendFileNotFoundV3(res, fileId);
-            return;
-        }
-
-        const fields = req.query.fields as string;
-        if (fields && (fields.includes('etag') || fields.includes('kind,etag'))) {
-            res.status(400).json({
-                error: {
-                    code: 400,
-                    message: "Invalid field selection etag",
-                    errors: [{
-                        message: "Invalid field selection etag",
-                        domain: "global",
-                        reason: "invalidParameter",
-                        location: "fields",
-                        locationType: "parameter"
-                    }]
-                }
-            });
-            return;
-        }
-
+    app.get(['/drive/v3/files/:fileId', '/download/drive/v3/files/:fileId'], validate('file'), (req, res) => {
+        const file = getFile(req);
         if (req.query.alt === 'media') {
-            sendMedia(req, res, file, false);
-            return;
+            sendMedia(req, res, VERSION, file);
+        } else {
+            sendFile(req, res, VERSION, file);
         }
-
-        const v3File = toV3File(file);
-        if (fields) {
-            res.json(applyFields(v3File, fields));
-            return;
-        }
-        res.json(v3File);
     });
 
-    // Files: Update
-    app.patch('/drive/v3/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const updates = req.body || {};
-        const hasBody = Object.keys(updates).length > 0;
-        const hasQueryParams = req.query.addParents || req.query.removeParents;
-
-        if (!hasBody && !hasQueryParams) {
-            res.status(400).json({ error: { code: 400, message: "Bad Request: No updates provided" } });
-            return;
-        }
-
-        const updatedFile = driveStore.updateFile(fileId, updates);
-
-        if (!updatedFile) {
-            sendFileNotFoundV3(res, fileId);
-            return;
-        }
-
-        const addParents = req.query.addParents as string;
-        if (addParents) {
-            const parentsToAdd = addParents.split(',');
-            const currentParents = updatedFile.parents || [];
-            const newParents = [...new Set([...currentParents, ...parentsToAdd])]; // Union
-            // Update the file with new parents
-            const result = driveStore.updateFile(fileId, { parents: newParents });
-            if (result) {
-                Object.assign(updatedFile, result);
-            }
-        }
-
-        const removeParents = req.query.removeParents as string;
-        if (removeParents) {
-            const parentsToRemove = removeParents.split(',');
-            const currentParents = updatedFile.parents || [];
-            const newParents = currentParents.filter(p => !parentsToRemove.includes(p));
-            const result = driveStore.updateFile(fileId, { parents: newParents });
-            if (result) {
-                Object.assign(updatedFile, result);
-            }
-        }
-
-        res.json(toV3File(updatedFile));
+    app.patch('/drive/v3/files/:fileId', validate('file'), (req, res) => {
+        const file = getFile(req);
+        const metadata = parseUpdateMetadata(req, parseJsonBody(req.rawBody), file, VERSION, false);
+        sendFile(req, res, VERSION, driveStore.updateFile(file, metadata, { delays }));
     });
 
-    // Files: Delete
-    app.delete('/drive/v3/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-
-        const deleted = driveStore.deleteFile(fileId);
-
-        if (!deleted) {
-            sendFileNotFoundV3(res, fileId);
-            return;
-        }
-
-        res.status(204).send();
+    app.delete('/drive/v3/files/:fileId', (req, res) => {
+        driveStore.deleteFile(getFile(req).id, delays);
+        res.setHeader('Content-Type', 'text/html');
+        res.status(204).end();
     });
+
+    app.post('/drive/v3/files/:fileId/copy', validate('file'), (req, res) => {
+        const file = getFile(req);
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        sendFile(req, res, VERSION, driveStore.createFile({
+            name: file.name,
+            parents: file.parents,
+            mimeType: file.mimeType,
+            other: file.other,
+            ...Object.fromEntries(Object.entries(metadata).filter(([, value]) => value !== undefined))
+        }, file.content));
+    });
+
+    app.get('/drive/v3/changes/startPageToken', (req, res) => {
+        sendResource(req, res, VERSION, 'other', {
+            kind: 'drive#startPageToken',
+            startPageToken: driveStore.getStartPageToken()
+        });
+    });
+
+    app.get('/drive/v3/changes', validate('changeList'), (req, res) => {
+        if (!req.query.pageToken) {
+            // In v3 the gateway checks this, so there are no caching headers
+            throw new ApiError(400, 'Required parameter: pageToken', 'required', { location: 'pageToken', locationType: 'parameter', cache: 'none' });
+        }
+        const result = driveStore.getChanges(
+            String(req.query.pageToken),
+            parseInteger(req.query.pageSize, 'page_size') || 100,
+            req.query.includeRemoved !== 'false'
+        );
+        if (!result) throw invalidParameter('pageToken');
+        sendResource(req, res, VERSION, 'changeList', {
+            kind: 'drive#changeList',
+            nextPageToken: result.nextPageToken,
+            newStartPageToken: result.newStartPageToken,
+            changes: result.changes.map(change => ({
+                kind: 'drive#change',
+                type: 'file',
+                changeType: 'file',
+                time: change.time,
+                removed: change.removed,
+                fileId: change.fileId,
+                file: change.file && toV3File(change.file)
+            }))
+        });
+    });
+
+    app.post('/upload/drive/v3/files', validate('file'), (req, res) => handleUpload(req, res, VERSION, config.apiEndpoint));
+    app.patch('/upload/drive/v3/files/:fileId', validate('file'), (req, res) => handleUpload(req, res, VERSION, config.apiEndpoint));
 
     return app;
 };
+
