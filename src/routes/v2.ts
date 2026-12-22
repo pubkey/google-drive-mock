@@ -1,833 +1,267 @@
 import express, { Request, Response } from 'express';
-import { driveStore, generateDriveFileId } from '../store';
-import { toV2File, fromV2Update } from '../mappers';
-import { equalsIgnoreCase, splitOutsideLiterals, unescapeLiteral } from '../query-literal';
-import { sendFileNotFoundV2, sendMedia, sendNotModifiedIfMatches, sendPreconditionFailed } from '../responses';
+import { ApiError, ApiVersion, invalidParameter, sendJson } from '../errors';
+import { ResourceKind, sendResource, validateFields } from '../fields';
+import { findFiles, parseInteger } from '../list';
+import { getMimeTypeByName, parseCreateMetadata, parseJsonBody, parseUpdateMetadata } from '../metadata';
+import { checkPreconditions } from '../preconditions';
+import { toV2File, toV2ParentReference, userV2 } from '../resources';
+import { DriveFile, FileMetadata, driveStore, generateDriveFileId, getEtag } from '../store';
 import { AppConfig } from '../types';
+import { getBaseUrl, handleUpload, sendFile, sendMedia, sendNotModified } from '../uploads';
+import { getFileOrThrow, propagationDelays } from './common';
+
+const VERSION: ApiVersion = 'v2';
 
 export const createV2Router = (config: AppConfig) => {
     const app = express.Router();
-
-    // The ETag header of v2 responses is equal to the etag in the body
-    app.use((req, res, next) => {
-        const originalJson = res.json;
-        res.json = (body) => {
-            if (res.statusCode === 200 && body && typeof body.etag === 'string') {
-                res.setHeader('ETag', body.etag);
-            }
-            return originalJson.call(res, body);
-        };
+    const delays = propagationDelays(config);
+    const baseUrl = (req: Request) => getBaseUrl(req, config.apiEndpoint);
+    const validate = (kind: ResourceKind): express.RequestHandler => (req, res, next) => {
+        validateFields(req, VERSION, kind);
         next();
+    };
+    const getFile = (req: Request) => {
+        const file = getFileOrThrow(req, VERSION);
+        // Reading the content was not tested with If-Match
+        if (req.query.alt !== 'media') checkPreconditions(req, VERSION, file);
+        return file;
+    };
+    const send = (req: Request, res: Response, file: DriveFile) => sendFile(req, res, VERSION, file, config.apiEndpoint);
+    const sendList = (req: Request, res: Response, kind: ResourceKind, body: Record<string, unknown>) => sendResource(req, res, VERSION, kind, {
+        etag: `"${Buffer.from(String(Math.random())).toString('base64url')}"`,
+        selfLink: baseUrl(req) + req.originalUrl,
+        ...body
     });
 
-    // V2 Files: Create
-    app.post('/drive/v2/files', (req: Request, res: Response) => {
-        const v2Body = req.body || {};
-        const fileData = fromV2Update(v2Body);
-
-        const name = fileData.name || v2Body.title || "Untitled";
-
-        const newFile = driveStore.createFile({
-            ...fileData,
-            name: name,
-            mimeType: fileData.mimeType || "application/octet-stream",
-            parents: fileData.parents || []
-        });
-
-        res.status(200).json(toV2File(newFile));
+    app.post('/drive/v2/files', validate('file'), (req, res) => {
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        metadata.mimeType ||= getMimeTypeByName(metadata.name);
+        send(req, res, driveStore.createFile(metadata, undefined, true));
     });
 
-    // V2 Generate IDs (Must come before /:fileId)
-    app.get('/drive/v2/files/generateIds', (req: Request, res: Response) => {
-        const count = parseInt(req.query.maxResults as string) || 10;
-        const ids = [];
-        for (let i = 0; i < count; i++) {
-            ids.push(generateDriveFileId());
-        }
-        res.json({
-            kind: "drive#generatedIds",
-            ids: ids,
-            space: req.query.space || 'drive'
+    // Must come before /:fileId
+    app.get('/drive/v2/files/generateIds', (req, res) => {
+        const count = parseInteger(req.query.maxResults, 'max_results') ?? 10;
+        sendResource(req, res, VERSION, 'other', {
+            kind: 'drive#generatedIds',
+            space: req.query.space || 'drive',
+            ids: Array.from({ length: count }, generateDriveFileId)
         });
     });
 
-    // V2 Files: Get
-    app.get('/drive/v2/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.getFile(fileId);
+    app.delete('/drive/v2/files/trash', (req, res) => {
+        driveStore.listFiles().filter(file => file.trashed).forEach(file => driveStore.deleteFile(file.id, delays));
+        res.status(204).end();
+    });
 
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
+    app.get('/drive/v2/files/:fileId', validate('file'), (req, res) => {
+        const file = getFile(req);
         if (req.query.alt === 'media') {
-            sendMedia(req, res, file, true);
-            return;
+            sendMedia(req, res, VERSION, file);
+        } else if (!sendNotModified(req, res, getEtag(file))) {
+            send(req, res, file);
         }
-
-        if (sendNotModifiedIfMatches(req, res, file.etag)) {
-            return;
-        }
-        res.json(toV2File(file));
     });
 
-    // V2 Export
-    app.get('/drive/v2/files/:fileId/export', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
+    app.get('/drive/v2/files/:fileId/export', (req, res) => {
         // Mock export: just return content. Real API validates mimeType compatibility.
-        res.send(file.content || "");
+        res.send(getFile(req).content);
     });
 
-    // V2 Watch
-    app.post('/drive/v2/files/:fileId/watch', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        // Mock Channel response
-        res.json({
-            kind: "api#channel",
-            id: req.body.id || Math.random().toString(36).substring(7),
-            resourceId: fileId,
-            resourceUri: `${config.apiEndpoint}/drive/v2/files/${fileId}`,
-            token: req.body.token,
+    app.post('/drive/v2/files/:fileId/watch', (req, res) => {
+        const file = getFile(req);
+        const body = parseJsonBody(req.rawBody);
+        sendJson(res, {
+            kind: 'api#channel',
+            id: body.id || Math.random().toString(36).substring(7),
+            resourceId: file.id,
+            resourceUri: `${baseUrl(req)}/drive/v2/files/${file.id}`,
+            token: body.token,
             expiration: Date.now() + 3600000 // 1 hour
         });
     });
 
-    // V2 Files: Update (PUT)
-    app.put('/drive/v2/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const v2Body = req.body || {};
-        const updates = fromV2Update(v2Body);
-
-        const existingFile = driveStore.getFile(fileId);
-        if (!existingFile) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const ifMatchHeader = req.headers['if-match'];
-        const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-        if (ifMatch && ifMatch !== '*') {
-            const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
-            const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
-            if (cleanIfMatch !== cleanEtag) {
-                sendPreconditionFailed(res);
-                return;
-            }
-        }
-
-        // Handle addParents/removeParents
-        let parents = existingFile.parents || [];
-        const addParents = req.query.addParents as string;
-        const removeParents = req.query.removeParents as string;
-
-        if (addParents) {
-            const toAdd = addParents.split(',');
-            toAdd.forEach(id => {
-                if (!parents.includes(id)) parents.push(id);
-            });
-        }
-
-        if (removeParents) {
-            const toRemove = removeParents.split(',');
-            parents = parents.filter(id => !toRemove.includes(id));
-        }
-
-        // Merge parents into updates if they were modified
-        if (addParents || removeParents) {
-            updates.parents = parents;
-        }
-
-        const updatedFile = driveStore.updateFile(fileId, updates);
-        res.json(toV2File(updatedFile!));
-    });
-
-    // V2 Files: Patch (PATCH)
-    app.patch('/drive/v2/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const v2Body = req.body || {};
-        const updates = fromV2Update(v2Body);
-
-        const existingFile = driveStore.getFile(fileId);
-        if (!existingFile) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const ifMatchHeader = req.headers['if-match'];
-        const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-        if (ifMatch && ifMatch !== '*') {
-            const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
-            const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
-            if (cleanIfMatch !== cleanEtag) {
-                sendPreconditionFailed(res);
-                return;
-            }
-        }
-
-        // Handle addParents/removeParents
-        let parents = existingFile.parents || [];
-        const addParents = req.query.addParents as string;
-        const removeParents = req.query.removeParents as string;
-
-        if (addParents) {
-            const toAdd = addParents.split(',');
-            toAdd.forEach(id => {
-                if (!parents.includes(id)) parents.push(id);
-            });
-        }
-
-        if (removeParents) {
-            const toRemove = removeParents.split(',');
-            parents = parents.filter(id => !toRemove.includes(id));
-        }
-
-        // Merge parents into updates if they were modified
-        if (addParents || removeParents) {
-            updates.parents = parents;
-        }
-
-        const updatedFile = driveStore.updateFile(fileId, updates);
-        res.json(toV2File(updatedFile!));
-    });
-
-    // V2 Files: List
-    app.get('/drive/v2/files', (req: Request, res: Response) => {
-        let files = driveStore.listFiles();
-        const q = req.query.q as string;
-
-        if (q) {
-            const parts = splitOutsideLiterals(q, ' and ').map(p => p.trim());
-            files = files.filter(file => {
-                return parts.every(part => {
-                    if (part.startsWith("title = '")) {
-                        const title = unescapeLiteral(part.match(/title = '(.*)'/)?.[1]);
-                        return equalsIgnoreCase(file.name, title);
-                    }
-
-                    if (part.startsWith("title contains '")) {
-                        const token = unescapeLiteral(part.match(/title contains '(.*)'/)?.[1]);
-                        return token && file.name.includes(token);
-                    }
-
-                    if (part.startsWith("name = '")) {
-                        const name = unescapeLiteral(part.match(/name = '(.*)'/)?.[1]);
-                        return equalsIgnoreCase(file.name, name);
-                    }
-                    if (part.startsWith("name contains '")) {
-                        const token = unescapeLiteral(part.match(/name contains '(.*)'/)?.[1]);
-                        return token && file.name.includes(token);
-                    }
-                    if (part.includes(" in parents")) {
-                        const parentId = unescapeLiteral(part.match(/'(.*)' in parents/)?.[1]);
-                        return parentId && file.parents?.includes(parentId);
-                    }
-                    if (part === "trashed = false") {
-                        return file.trashed !== true;
-                    }
-                    if (part === "trashed = true") {
-                        return file.trashed === true;
-                    }
-                    if (part.startsWith("mimeType = '")) {
-                        const mime = unescapeLiteral(part.match(/mimeType = '(.*)'/)?.[1]);
-                        return file.mimeType === mime;
-                    }
-                    return true;
-                });
-            });
-        }
-
-        res.json({
-            kind: "drive#fileList",
-            etag: `"mock-etag-${Date.now()}"`,
-            selfLink: `http://localhost/drive/v2/files`,
-            items: files.map(f => toV2File(f))
-        });
-    });
-
-    // V2 About
-    app.get('/drive/v2/about', (req: Request, res: Response) => {
-        const about = driveStore.getAbout();
-        res.json({
-            kind: "drive#about",
-            etag: `"mock-about-etag"`,
-            selfLink: `http://localhost/drive/v2/about`,
-            name: about.user.displayName,
-            user: about.user,
-            quotaBytesTotal: about.storageQuota.limit,
-            quotaBytesUsed: about.storageQuota.usage,
-            quotaBytesUsedAggregate: about.storageQuota.usage,
-            quotaBytesUsedInTrash: about.storageQuota.usageInDriveTrash,
-            rootFolderId: "root"
-        });
-    });
-
-    // V2 Changes
-    app.get('/drive/v2/changes', (req: Request, res: Response) => {
-        const pageToken = req.query.pageToken as string;
-        const result = driveStore.getChanges(pageToken);
-
-        const v2Changes = result.changes.map(change => ({
-            kind: "drive#change",
-            id: Math.random().toString(36).substring(7),
-            fileId: change.fileId,
-            file: change.file ? toV2File(change.file) : undefined,
-            deleted: change.removed,
-            modificationDate: change.time
-        }));
-
-        res.json({
-            kind: "drive#changeList",
-            etag: `"mock-changes-etag"`,
-            selfLink: `http://localhost/drive/v2/changes`,
-            items: v2Changes,
-            largestChangeId: result.newStartPageToken ? parseInt(result.newStartPageToken) : 0,
-            nextPageToken: result.nextPageToken
-        });
-    });
-
-    // V2 Changes: Get Start Page Token
-    app.get('/drive/v2/changes/startPageToken', (req: Request, res: Response) => {
-        const token = driveStore.getStartPageToken();
-        res.json({
-            kind: "drive#startPageToken",
-            startPageToken: token
-        });
-    });
-
-    // Helper for multipart parsing
-    const parseMultipart = (rawBody: string, boundary: string) => {
-        const parts = rawBody.split(`--${boundary}`);
-        const validParts = parts.filter(p => p.trim() !== '' && p.trim() !== '--');
-
-        if (validParts.length < 2) {
-            return null;
-        }
-
-        const parsePart = (rawPart: string) => {
-            let splitIndex = rawPart.indexOf('\r\n\r\n');
-            let separatorLength = 4;
-            if (splitIndex === -1) {
-                splitIndex = rawPart.indexOf('\n\n');
-                separatorLength = 2;
-            }
-            if (splitIndex === -1) {
-                return null;
-            }
-            const headers = rawPart.substring(0, splitIndex).trim();
-            const body = rawPart.substring(splitIndex + separatorLength);
-            return {
-                headers,
-                body: body.replace(/(\r\n|\n)$/, '')
-            };
-        };
-
-        const metadataPart = parsePart(validParts[0]);
-        const contentPart = parsePart(validParts[1]);
-
-        if (!metadataPart || !contentPart) {
-            return null;
-        }
-
-        let metadata;
-        try {
-            metadata = JSON.parse(metadataPart.body);
-        } catch {
-            return null;
-        }
-
-        let content;
-        try {
-            content = JSON.parse(contentPart.body);
-        } catch {
-            content = contentPart.body;
-        }
-
-        return { metadata, content };
+    const update = (req: Request, res: Response) => {
+        const file = getFile(req);
+        const metadata = parseUpdateMetadata(req, parseJsonBody(req.rawBody), file, VERSION, false);
+        const isOnlyMoved = !!(req.query.addParents || req.query.removeParents);
+        // In v2, also a request without changes sets the modifiedDate
+        send(req, res, driveStore.updateFile(file, metadata, { delays, touch: !isOnlyMoved && !isOnlyLabels(metadata) }));
     };
+    app.put('/drive/v2/files/:fileId', validate('file'), update);
+    app.patch('/drive/v2/files/:fileId', validate('file'), update);
 
-    // V2 Upload (POST)
-    app.post('/upload/drive/v2/files', (req: Request, res: Response) => {
-        const uploadType = req.query.uploadType as string;
-
-        // V2 behavior: If-None-Match on POST seems to check against the collection or just strictly fail if an entity exists contextually.
-        // Tests show it returns 412 Precondition Failed when '*' is used.
-        const ifNoneMatch = req.headers['if-none-match'];
-        if (ifNoneMatch) {
-            sendPreconditionFailed(res, 'If-None-Match');
-            return;
-        }
-
-        if (uploadType === 'media') {
-            let rawBody = req.body;
-            // Handle edge case where express.json() parses empty body as {}
-            if (req.headers['content-length'] === '0' && JSON.stringify(rawBody) === '{}') {
-                rawBody = '';
-            }
-
-            // For simple upload, metadata is default
-            const name = "Untitled";
-
-            const newFile = driveStore.createFile({
-                name: name,
-                mimeType: req.headers['content-type'] || "application/octet-stream",
-                parents: [],
-                content: rawBody
-            });
-            res.status(200).json(toV2File(newFile));
-            return;
-        }
-
-        if (uploadType === 'multipart') {
-            const contentTypeHeader = req.headers['content-type'];
-            const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-
-            if (!contentType || !contentType.includes('multipart/related')) {
-                res.status(400).json({ error: { code: 400, message: "Content-Type must be multipart/related" } });
-                return;
-            }
-
-            const boundaryMatch = contentType.match(/boundary=(.+)/);
-            if (!boundaryMatch) {
-                res.status(400).json({ error: { code: 400, message: "Multipart boundary missing" } });
-                return;
-            }
-            let boundary = boundaryMatch[1];
-            if (boundary.startsWith('"') && boundary.endsWith('"')) {
-                boundary = boundary.substring(1, boundary.length - 1);
-            }
-
-            const rawBody = req.body;
-            if (typeof rawBody !== 'string') {
-                res.status(400).json({ error: { code: 400, message: "Body parsing failed" } });
-                return;
-            }
-
-            const parsed = parseMultipart(rawBody, boundary);
-            if (!parsed) {
-                res.status(400).json({ error: { code: 400, message: "Invalid multipart body" } });
-                return;
-            }
-
-            const { metadata, content } = parsed;
-            const fileData = fromV2Update(metadata);
-            const name = fileData.name || metadata.title || "Untitled";
-
-            const newFile = driveStore.createFile({
-                ...fileData,
-                name: name,
-                mimeType: fileData.mimeType || "application/octet-stream",
-                parents: fileData.parents || [],
-                content: content
-            });
-
-            res.status(200).json(toV2File(newFile));
-            return;
-        }
-
-        res.status(400).json({ error: { code: 400, message: "Invalid uploadType" } });
-    });
-
-    // V2 Upload (PUT)
-    app.put('/upload/drive/v2/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-
-        const existingFile = driveStore.getFile(fileId);
-        if (!existingFile) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const ifMatchHeader = req.headers['if-match'];
-        const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-        if (ifMatch && ifMatch !== '*') {
-            const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
-            const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
-            if (cleanIfMatch !== cleanEtag) {
-                sendPreconditionFailed(res);
-                return;
-            }
-        }
-
-        const uploadType = req.query.uploadType as string;
-
-        if (uploadType === 'media') {
-            let rawBody = req.body;
-            // Handle edge case where express.json() parses empty body as {}
-            if (req.headers['content-length'] === '0' && JSON.stringify(rawBody) === '{}') {
-                rawBody = '';
-            }
-
-            const updatedFile = driveStore.updateFile(fileId, {
-                content: rawBody,
-                modifiedTime: new Date().toISOString()
-            });
-            res.status(200).json(toV2File(updatedFile!));
-            return;
-        }
-
-        if (uploadType === 'multipart') {
-            const contentTypeHeader = req.headers['content-type'];
-            const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
-
-            if (!contentType || !contentType.includes('multipart/related')) {
-                res.status(400).json({ error: { code: 400, message: "Content-Type must be multipart/related" } });
-                return;
-            }
-
-            const boundaryMatch = contentType.match(/boundary=(.+)/);
-            if (!boundaryMatch) {
-                res.status(400).json({ error: { code: 400, message: "Multipart boundary missing" } });
-                return;
-            }
-            let boundary = boundaryMatch[1];
-            if (boundary.startsWith('"') && boundary.endsWith('"')) {
-                boundary = boundary.substring(1, boundary.length - 1);
-            }
-
-            const rawBody = req.body;
-            if (typeof rawBody !== 'string') {
-                res.status(400).json({ error: { code: 400, message: "Body parsing failed" } });
-                return;
-            }
-
-            const parsed = parseMultipart(rawBody, boundary);
-            if (!parsed) {
-                res.status(400).json({ error: { code: 400, message: "Invalid multipart body" } });
-                return;
-            }
-
-            const { metadata, content } = parsed;
-            const fileData = fromV2Update(metadata);
-
-            const updatedFile = driveStore.updateFile(fileId, {
-                ...fileData,
-                content: content,
-                modifiedTime: new Date().toISOString()
-            });
-
-            res.status(200).json(toV2File(updatedFile!));
-            return;
-        }
-
-        res.status(400).json({ error: { code: 400, message: "Invalid uploadType" } });
-    });
-
-    // V2 Trash
-    app.post('/drive/v2/files/:fileId/trash', (req: Request, res: Response) => {
-        const fileId = req.params.fileId;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.updateFile(fileId, { trashed: true });
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-        res.json(toV2File(file));
-    });
-
-    // V2 Untrash
-    app.post('/drive/v2/files/:fileId/untrash', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.updateFile(fileId, { trashed: false });
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-        res.json(toV2File(file));
-    });
-
-    // V2 Empty Trash
-    app.delete('/drive/v2/files/trash', (req: Request, res: Response) => {
-        const files = driveStore.listFiles();
-        const trashedFiles = files.filter(f => f.trashed);
-        trashedFiles.forEach(f => driveStore.deleteFile(f.id));
-        res.status(204).send();
-    });
-
-    // V2 Copy
-    app.post('/drive/v2/files/:fileId/copy', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const existingFile = driveStore.getFile(fileId);
-        if (!existingFile) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const v2Body = req.body || {};
-        const title = v2Body.title || `Copy of ${existingFile.name}`;
-
-        const newFile = driveStore.createFile({
-            ...existingFile,
-            id: undefined,
-            name: title,
-            parents: existingFile.parents
-        });
-
-        res.json(toV2File(newFile));
-    });
-
-    // V2 Touch
-    app.post('/drive/v2/files/:fileId/touch', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const now = new Date().toISOString();
-        const file = driveStore.updateFile(fileId, { modifiedTime: now });
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-        res.json(toV2File(file));
-    });
-
-    // V2 Parents: List
-    app.get('/drive/v2/files/:fileId/parents', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const parents = (file.parents || []).map(parentId => ({
-            kind: "drive#parentReference",
-            id: parentId,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${parentId}`,
-            parentLink: `${config.apiEndpoint}/drive/v2/files/${parentId}`,
-            isRoot: false // Mock Assumption
-        }));
-
-        res.json({
-            kind: "drive#parentList",
-            etag: `"parentList-${file.etag}"`,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${fileId}/parents`,
-            items: parents
-        });
-    });
-
-    // V2 Parents: Get
-    app.get('/drive/v2/files/:fileId/parents/:parentId', (req: Request, res: Response) => {
-        const { fileId, parentId } = req.params as { fileId: string, parentId: string };
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        if (!file.parents || !file.parents.includes(parentId)) {
-            res.status(404).json({ error: { code: 404, message: "Parent not found" } });
-            return;
-        }
-
-        res.json({
-            kind: "drive#parentReference",
-            id: parentId,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${parentId}`,
-            parentLink: `${config.apiEndpoint}/drive/v2/files/${parentId}`,
-            isRoot: false
-        });
-    });
-
-    // V2 Parents: Insert
-    app.post('/drive/v2/files/:fileId/parents', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        const newParentId = req.body.id;
-
-        if (!newParentId) {
-            res.status(400).json({ error: { code: 400, message: "Parent ID required in body" } });
-            return;
-        }
-
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const currentParents = file.parents || [];
-        if (!currentParents.includes(newParentId)) {
-            driveStore.updateFile(fileId, { parents: [...currentParents, newParentId] });
-        }
-
-        res.json({
-            kind: "drive#parentReference",
-            id: newParentId,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${newParentId}`,
-            parentLink: `${config.apiEndpoint}/drive/v2/files/${newParentId}`,
-            isRoot: false
-        });
-    });
-
-    // V2 Parents: Delete
-    app.delete('/drive/v2/files/:fileId/parents/:parentId', (req: Request, res: Response) => {
-        const { fileId, parentId } = req.params as { fileId: string, parentId: string };
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        const currentParents = file.parents || [];
-        const newParents = currentParents.filter(p => p !== parentId);
-
-        if (newParents.length === currentParents.length) {
-            res.status(404).json({ error: { code: 404, message: "Parent not found" } });
-            return;
-        }
-
-        driveStore.updateFile(fileId, { parents: newParents });
-        res.status(204).send();
-    });
-
-    // V2 Revisions: List (Mocked)
-    app.get('/drive/v2/files/:fileId/revisions', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        // Return a single revision representing "head"
-        const revision = {
-            kind: "drive#revision",
-            etag: file.etag,
-            id: "head",
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${fileId}/revisions/head`,
-            mimeType: file.mimeType,
-            modifiedDate: file.modifiedTime,
-            published: true,
-            lastModifyingUser: {
-                kind: "drive#user",
-                displayName: "Mock User",
-                isAuthenticatedUser: true
-            }
-        };
-
-        res.json({
-            kind: "drive#revisionList",
-            etag: `"revisionList-${file.etag}"`,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${fileId}/revisions`,
-            items: [revision]
-        });
-    });
-
-    // V2 Revisions: Get (Mocked)
-    app.get('/drive/v2/files/:fileId/revisions/:revisionId', (req: Request, res: Response) => {
-        const { fileId, revisionId } = req.params as { fileId: string, revisionId: string };
-        const file = driveStore.getFile(fileId);
-        if (!file) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        if (revisionId !== 'head' && revisionId !== '1') {
-            res.status(404).json({ error: { code: 404, message: "Revision not found" } });
-            return;
-        }
-
-        const revision = {
-            kind: "drive#revision",
-            etag: file.etag,
-            id: revisionId,
-            selfLink: `${config.apiEndpoint}/drive/v2/files/${fileId}/revisions/${revisionId}`,
-            mimeType: file.mimeType,
-            modifiedDate: file.modifiedTime,
-            published: true,
-            lastModifyingUser: {
-                kind: "drive#user",
-                displayName: "Mock User",
-                isAuthenticatedUser: true
-            }
-        };
-
-        res.json(revision);
-    });
-
-    // V2 Files: Delete
-    app.delete('/drive/v2/files/:fileId', (req: Request, res: Response) => {
-        const fileId = req.params.fileId as string;
-        if (typeof fileId !== 'string') {
-            res.status(400).send("Invalid file ID");
-            return;
-        }
-        const existingFile = driveStore.getFile(fileId);
-
-        // V2 specific: often returns 404 for not found, same as V3 check
-        if (!existingFile) {
-            sendFileNotFoundV2(res, fileId);
-            return;
-        }
-
-        // Check for Precondition (If-Match) - V2 respects this more often
-        const ifMatchHeader = req.headers['if-match'];
-        const ifMatch = Array.isArray(ifMatchHeader) ? ifMatchHeader[0] : ifMatchHeader;
-        if (ifMatch && ifMatch !== '*') {
-            const cleanIfMatch = ifMatch.replace(/^"|"$/g, '');
-            const cleanEtag = existingFile.etag.replace(/^"|"$/g, '');
-            if (cleanIfMatch !== cleanEtag) {
-                sendPreconditionFailed(res);
-                return;
-            }
-        }
-
-        driveStore.deleteFile(fileId);
+    app.delete('/drive/v2/files/:fileId', (req, res) => {
+        driveStore.deleteFile(getFile(req).id, delays);
         // The real API sends this constant value, it is the etag of an empty response
         res.setHeader('ETag', '"vyGp6PvFo4RvsFtPoIWeCReyIC8"');
-        res.status(204).send();
+        res.setHeader('Content-Type', 'text/html');
+        res.status(204).end();
+    });
+
+    app.get('/drive/v2/files', validate('fileList'), (req, res) => {
+        const { files, nextPageToken } = findFiles(req, VERSION);
+        const url = baseUrl(req) + req.originalUrl;
+        let nextLink: string | undefined;
+        if (nextPageToken) {
+            const next = new URL(url);
+            next.searchParams.set('pageToken', nextPageToken);
+            nextLink = next.href;
+        }
+        sendList(req, res, 'fileList', {
+            kind: 'drive#fileList',
+            incompleteSearch: false,
+            nextPageToken,
+            nextLink,
+            items: files.map(file => toV2File(file, baseUrl(req)))
+        });
+    });
+
+    app.get('/drive/v2/about', (req, res) => {
+        sendList(req, res, 'other', {
+            kind: 'drive#about',
+            name: userV2().displayName,
+            user: userV2(),
+            quotaBytesTotal: '10000000000',
+            quotaBytesUsed: '0',
+            quotaBytesUsedAggregate: '0',
+            quotaBytesUsedInTrash: '0',
+            rootFolderId: driveStore.rootId
+        });
+    });
+
+    app.get('/drive/v2/changes', validate('changeList'), (req, res) => {
+        const result = driveStore.getChanges(
+            String(req.query.pageToken || 1),
+            parseInteger(req.query.maxResults, 'max_results') || 100,
+            req.query.includeDeleted !== 'false'
+        );
+        if (!result) throw invalidParameter('pageToken');
+        sendList(req, res, 'changeList', {
+            kind: 'drive#changeList',
+            nextPageToken: result.nextPageToken,
+            newStartPageToken: result.newStartPageToken,
+            largestChangeId: String(Number(driveStore.getStartPageToken()) - 1),
+            items: result.changes.map(change => {
+                const id = String(Date.parse(change.time));
+                return {
+                    kind: 'drive#change',
+                    type: 'file',
+                    changeType: 'file',
+                    id,
+                    selfLink: `${baseUrl(req)}/drive/v2/changes/${id}`,
+                    fileId: change.fileId,
+                    file: change.file && toV2File(change.file, baseUrl(req)),
+                    deleted: change.removed,
+                    modificationDate: change.time
+                };
+            })
+        });
+    });
+
+    app.get('/drive/v2/changes/startPageToken', (req, res) => {
+        sendResource(req, res, VERSION, 'other', {
+            kind: 'drive#startPageToken',
+            startPageToken: driveStore.getStartPageToken()
+        });
+    });
+
+    app.post('/upload/drive/v2/files', validate('file'), (req, res) => handleUpload(req, res, VERSION, config.apiEndpoint));
+    app.put('/upload/drive/v2/files/:fileId', validate('file'), (req, res) => handleUpload(req, res, VERSION, config.apiEndpoint));
+
+    app.post('/drive/v2/files/:fileId/trash', (req, res) => {
+        send(req, res, driveStore.updateFile(getFile(req), { trashed: true }, { delays }));
+    });
+
+    app.post('/drive/v2/files/:fileId/untrash', (req, res) => {
+        send(req, res, driveStore.updateFile(getFile(req), { trashed: false }, { delays }));
+    });
+
+    app.post('/drive/v2/files/:fileId/touch', (req, res) => {
+        send(req, res, driveStore.updateFile(getFile(req), {}, { touch: true }));
+    });
+
+    app.post('/drive/v2/files/:fileId/copy', validate('file'), (req, res) => {
+        const file = getFileOrThrow(req, VERSION);
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        send(req, res, driveStore.createFile({
+            // Without a title, the copy has the same name
+            name: file.name,
+            parents: file.parents,
+            mimeType: file.mimeType,
+            other: file.other,
+            ...Object.fromEntries(Object.entries(metadata).filter(([, value]) => value !== undefined))
+        }, file.content));
+    });
+
+    const getParent = (req: Request) => {
+        const file = getFileOrThrow(req, VERSION);
+        const parentId = req.params.parentId === 'root' ? driveStore.rootId : String(req.params.parentId);
+        if (!file.parents.includes(parentId)) {
+            throw new ApiError(404, `${parentId} is not a parent of ${file.id}`, 'notFound', { location: 'parent', locationType: 'other' });
+        }
+        return { file, parentId };
+    };
+
+    app.get('/drive/v2/files/:fileId/parents', (req, res) => {
+        const file = getFileOrThrow(req, VERSION);
+        sendList(req, res, 'other', {
+            kind: 'drive#parentList',
+            items: file.parents.map(parentId => toV2ParentReference(file.id, parentId, baseUrl(req)))
+        });
+    });
+
+    app.get('/drive/v2/files/:fileId/parents/:parentId', (req, res) => {
+        const { file, parentId } = getParent(req);
+        sendResource(req, res, VERSION, 'other', toV2ParentReference(file.id, parentId, baseUrl(req)));
+    });
+
+    // Files have only one parent, so this moves the file
+    app.post('/drive/v2/files/:fileId/parents', (req, res) => {
+        const file = getFileOrThrow(req, VERSION);
+        const { parents } = parseUpdateMetadata(req, { parents: [parseJsonBody(req.rawBody)] }, file, VERSION, false);
+        driveStore.updateFile(file, { parents });
+        sendResource(req, res, VERSION, 'other', toV2ParentReference(file.id, parents![0], baseUrl(req)));
+    });
+
+    app.delete('/drive/v2/files/:fileId/parents/:parentId', (req, res) => {
+        driveStore.updateFile(getParent(req).file, { parents: [driveStore.rootId] });
+        res.status(204).end();
+    });
+
+    // Revisions are mocked, there is only the current one
+    const toRevision = (file: DriveFile, id: string, req: Request) => ({
+        kind: 'drive#revision',
+        etag: getEtag(file),
+        id,
+        selfLink: `${baseUrl(req)}/drive/v2/files/${file.id}/revisions/${id}`,
+        mimeType: file.mimeType,
+        modifiedDate: file.modifiedTime,
+        published: false,
+        pinned: false,
+        fileSize: String(file.content.length),
+        lastModifyingUser: userV2()
+    });
+
+    app.get('/drive/v2/files/:fileId/revisions', (req, res) => {
+        const file = getFileOrThrow(req, VERSION);
+        sendList(req, res, 'other', { kind: 'drive#revisionList', items: [toRevision(file, file.headRevisionId, req)] });
+    });
+
+    app.get('/drive/v2/files/:fileId/revisions/:revisionId', (req, res) => {
+        const file = getFileOrThrow(req, VERSION);
+        const id = String(req.params.revisionId);
+        if (id !== 'head' && id !== '1' && id !== file.headRevisionId) {
+            throw new ApiError(404, 'Revision not found', 'notFound');
+        }
+        sendResource(req, res, VERSION, 'other', toRevision(file, id, req));
     });
 
     return app;
 };
+
+/** Starring and trashing with v2 does also not change the modifiedDate */
+function isOnlyLabels(metadata: FileMetadata): boolean {
+    const { starred, trashed, ...rest } = metadata;
+    return (starred !== undefined || trashed !== undefined) && Object.values(rest).every(value => value === undefined);
+}

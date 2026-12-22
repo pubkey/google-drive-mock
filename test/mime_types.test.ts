@@ -55,7 +55,7 @@ describe('MIME Type Handling', () => {
         expect(await getRes.json()).toEqual(content);
     });
 
-    it('should update MIME type and return new Content-Type header', { timeout: 10000 }, async () => {
+    it('should only change the MIME type together with the content', { timeout: 10000 }, async () => {
         // Create as text/plain
         const createRes = await fetch(`${config.baseUrl}/drive/v3/files`, {
             method: 'POST',
@@ -87,7 +87,7 @@ describe('MIME Type Handling', () => {
         });
         expect(getRes.headers.get('content-type')).toContain('text/plain');
 
-        // Update to text/csv
+        // Try to update to text/csv
         const updateRes = await fetch(`${config.baseUrl}/drive/v3/files/${fileId}`, {
             method: 'PATCH',
             headers: {
@@ -100,21 +100,26 @@ describe('MIME Type Handling', () => {
         });
         expect(updateRes.status).toBe(200);
         const updateJson = await updateRes.json();
-        if (config.baseUrl.includes('googleapis') && updateJson.mimeType !== 'text/csv') {
-            console.warn('Real API did not update mimeType via PATCH metadata. Skipping assertion.');
-        } else {
-            expect(updateJson.mimeType).toBe('text/csv');
-        }
+        // The real API ignores the mimeType in a metadata update
+        expect(updateJson.mimeType).toBe('text/plain');
 
-        // Verify updated
+        // Verify not updated
         getRes = await fetch(`${config.baseUrl}/drive/v3/files/${fileId}?alt=media`, {
             headers: { 'Authorization': `Bearer ${config.token}` }
         });
 
-        // Real API might stick to original content type for simple text files unless content changes
-        if (!config.baseUrl.includes('googleapis')) {
-            expect(getRes.headers.get('content-type')).toContain('text/csv');
-        }
+        expect(getRes.headers.get('content-type')).toContain('text/plain');
+
+        // An upload with another Content-Type changes it
+        const uploadRes = await fetch(`${config.baseUrl}/upload/drive/v3/files/${fileId}?uploadType=media`, {
+            method: 'PATCH',
+            headers: {
+                'Authorization': `Bearer ${config.token}`,
+                'Content-Type': 'text/csv'
+            },
+            body: 'a,b'
+        });
+        expect((await uploadRes.json()).mimeType).toBe('text/csv');
     });
 
     it('should respect Content-Type header in V2 media upload', async () => {

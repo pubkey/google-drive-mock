@@ -1,342 +1,190 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { STATUS_CODES } from 'http';
-import { driveStore } from './store';
-import { applyFields, toV3File } from './mappers';
-import { fileNotFoundV3Body } from './responses';
-import { Request, Response } from 'express';
+import * as crypto from 'crypto';
+import { Express, Request, Response } from 'express';
+import { IncomingMessage, OutgoingHttpHeaders, STATUS_CODES, ServerResponse } from 'http';
+import { Socket } from 'net';
+import { ApiError, ApiVersion } from './errors';
+
+/**
+ * Handles /batch/drive/v3 and /batch/drive/v2.
+ * Each part is sent to the normal routes, so it always has the same result as a single request.
+ */
 
 interface BatchPart {
-    contentId: string;
+    contentId?: string;
     method: string;
     url: string;
     headers: Record<string, string>;
-    body?: any;
+    body: string;
 }
 
-
-interface BatchResponse {
-    contentId: string;
-    statusCode: number;
-    headers?: Record<string, string>;
-    body?: any;
+interface PartResponse {
+    status: number;
+    headers: OutgoingHttpHeaders;
+    body: Buffer;
+    isUnknownRoute?: boolean;
 }
 
-export const handleBatchRequest = (req: Request, res: Response) => {
-    // ... (unchanged)
-    const contentType = req.headers['content-type'];
-    if (!contentType || !contentType.includes('multipart/mixed')) {
-        return res.status(400).send('Content-Type must be multipart/mixed');
+/** Errors of the whole batch are inside of an array */
+class BatchError extends ApiError {
+    constructor(message: string) {
+        super(400, message, 'badRequest', { status: 'INVALID_ARGUMENT' });
     }
+}
 
-    const boundaryMatch = contentType.match(/boundary=(.+)/);
-    if (!boundaryMatch) {
-        return res.status(400).send('Multipart boundary missing');
+const failedToParse = (reason: string, bodyLength: number) =>
+    new BatchError(`Failed to parse batch request, error: ${reason}. Received batch body: (${bodyLength}) bytes redacted`);
+
+function splitHead(text: string): [string[], string] {
+    const separator = /\r?\n\r?\n/.exec(text);
+    const head = separator ? text.slice(0, separator.index) : text;
+    return [head.split(/\r?\n/).filter(line => line.trim()), separator ? text.slice(separator.index + separator[0].length) : ''];
+}
+
+function parseHeaders(lines: string[]): Record<string, string> {
+    return Object.fromEntries(lines.map(line => {
+        const index = line.indexOf(':');
+        return [line.slice(0, index).trim().toLowerCase(), line.slice(index + 1).trim()];
+    }));
+}
+
+function parseBatch(body: string, boundary: string): BatchPart[] {
+    const parts = `\n${body}`.split(`\n--${boundary}`).slice(1).filter(part => !part.startsWith('--'));
+    if (parts.length === 0) {
+        throw failedToParse(' 0 items', 0);
     }
-    let boundary = boundaryMatch[1];
-    if (boundary.startsWith('"') && boundary.endsWith('"')) {
-        boundary = boundary.substring(1, boundary.length - 1);
+    return parts.map(part => {
+        const [outerHead, http] = splitHead(part.replace(/^\r?\n/, ''));
+        const [[requestLine = '', ...headers], content] = splitHead(http.trimStart());
+        const match = /^([A-Z]+) (\S+)(?: HTTP\/\d(?:\.\d)?)?\s*$/.exec(requestLine);
+        if (!match) {
+            throw failedToParse(`Failed in parsing HTTP headers: (${requestLine.length} bytes redacted)`, 0);
+        }
+        return {
+            contentId: parseHeaders(outerHead)['content-id'],
+            method: match[1],
+            // Absolute urls are also accepted
+            url: match[2].replace(/^https?:\/\/[^/]+/, ''),
+            headers: parseHeaders(headers),
+            body: content.trim()
+        };
+    });
+}
+
+/**
+ * Runs a request on the express app without a network connection
+ */
+function runRequest(api: Express, part: BatchPart, headers: Record<string, string>): Promise<PartResponse> {
+    return new Promise((resolve, reject) => {
+        const body = Buffer.from(part.body);
+        const req = new IncomingMessage(new Socket());
+        req.method = part.method;
+        req.url = part.url;
+        req.headers = { ...headers, 'content-length': String(body.length) };
+        if (body.length > 0) req.push(body);
+        req.push(null);
+
+        const res = new ServerResponse(req);
+        const chunks: Buffer[] = [];
+        res.write = ((chunk: Buffer | string) => {
+            chunks.push(Buffer.from(chunk as string));
+            return true;
+        }) as typeof res.write;
+        res.end = ((chunk?: Buffer | string) => {
+            if (chunk) chunks.push(Buffer.from(chunk as string));
+            resolve({
+                status: res.statusCode,
+                headers: res.getHeaders(),
+                body: Buffer.concat(chunks),
+                isUnknownRoute: (res as Response).locals?.isUnknownRoute
+            });
+            return res;
+        }) as typeof res.end;
+        (api as unknown as (req: IncomingMessage, res: ServerResponse, next: (error?: unknown) => void) => void)(req, res, reject);
+    });
+}
+
+const toErrorResponse = (error: ApiError): PartResponse => ({
+    status: error.code,
+    headers: { 'content-type': 'application/json; charset=UTF-8' },
+    body: Buffer.from(JSON.stringify(error.body, null, 2) + '\n')
+});
+
+async function runPart(api: Express, part: BatchPart, req: Request, version: ApiVersion): Promise<PartResponse> {
+    const path = part.url.split('?')[0];
+    const otherVersion = version === 'v2' ? 'v3' : 'v2';
+    if (path.startsWith(`/drive/${otherVersion}/`)) {
+        return toErrorResponse(new ApiError(400, 'The request did not match the specified API.', 'endpointConstraintMismatch', {
+            location: 'path', locationType: 'other'
+        }));
     }
-
-    const rawBody = req.body;
-    if (typeof rawBody !== 'string') {
-        return res.status(400).send('Body parsing failed');
+    const isDrive = path.startsWith(`/drive/${version}/`);
+    const authorization = req.get('authorization');
+    const response = isDrive && await runRequest(api, part, {
+        host: req.get('host') || 'localhost',
+        ...(authorization && { authorization }),
+        ...part.headers
+    });
+    if (!response || response.isUnknownRoute) {
+        const message = `URL path: ${part.url} could not be resolved. Maybe there is an error parsing the batch item.`;
+        return toErrorResponse(new ApiError(404, message, 'notFound', { status: 'NOT_FOUND' }));
     }
-
-    const parts = parseMultipart(rawBody, boundary);
-    res.locals.batchMethods = parts.map(part => part.method);
-    const responses: BatchResponse[] = [];
-
-    for (const part of parts) {
-        const response = processPart(part, req);
-        responses.push(response);
+    if (response.status < 300 && part.method === 'GET' && /[?&]alt=media(&|$)/.test(part.url)) {
+        // Content is not part of the response, the client has to download it
+        return {
+            ...toErrorResponse(new ApiError(302, 'Unknown Error.', 'backendError', { status: 'UNKNOWN' })),
+            headers: {
+                'content-length': '0',
+                'content-type': 'application/json; charset=UTF-8',
+                'cache-control': 'no-cache',
+                location: `${req.protocol}://${req.get('host')}/download${part.url}`
+            }
+        };
     }
+    return response;
+}
 
-    const responseBoundary = `batch_${Math.random().toString(36).substring(2)}`;
-    const responseBody = buildMultipartResponse(responses, responseBoundary);
-
-    res.set('Content-Type', `multipart/mixed; boundary=${responseBoundary}`);
-    res.end(responseBody);
+const HEADER_NAMES: Record<string, string> = {
+    'www-authenticate': 'WWW-Authenticate',
+    etag: 'ETag',
+    location: 'Location',
+    'content-type': 'Content-Type'
 };
 
-// ... parseMultipart unchanged ...
-
-function processPart(part: BatchPart, req: Request): BatchResponse {
-    const fileIdMatch = part.url.match(/\/drive\/v3\/files\/([^/?]+)/);
-    const filesListMatch = part.url.match(/\/drive\/v3\/files/);
-    const aboutMatch = part.url.match(/\/drive\/v3\/about/);
-
-    // Simple query parser
-    const queryIdx = part.url.indexOf('?');
-    const query: Record<string, string> = {};
-    if (queryIdx !== -1) {
-        const queryStr = part.url.substring(queryIdx + 1);
-        queryStr.split('&').forEach(pair => {
-            const [key, val] = pair.split('=');
-            if (key) query[key] = val ? decodeURIComponent(val) : '';
-        });
+function formatPart({ contentId }: BatchPart, { status, headers, body }: PartResponse): Buffer {
+    const lines = ['Content-Type: application/http'];
+    if (contentId) {
+        // '<item-0>' is answered with '<response-item-0>'
+        lines.push(`Content-ID: ${contentId.replace(/^<?/, '$&response-')}`);
     }
-
-    // Like the normal v3 routes, return only the selected fields
-    const select = (body: unknown) => query['fields'] ? applyFields(body, query['fields']) : body;
-
-    try {
-        // GET File
-        if (part.method === 'GET' && fileIdMatch) {
-            const fileId = fileIdMatch[1];
-            const file = driveStore.getFile(fileId);
-
-            if (!file) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
-
-            if (query['alt'] === 'media') {
-                // Return 302 Redirect to download URL
-                // We construct a fully qualified URL if possible, or relative.
-                // The Mock server is running on some port. We can try relative to the batch endpoint?
-                // Or better, we just use the path since most clients handle it.
-                // Real API returns absolute URL.
-                // We'll mimic Real API structure roughly: /drive/v3/files/{id}?alt=media
-                // But we need to serve the content on that GET route.
-                // `src/routes/v3.ts` already handles `GET /drive/v3/files/:id?alt=media`.
-
-                // We need the host. `req.headers.host` might work if passed through.
-                const host = req.headers.host || 'localhost';
-                const protocol = req.protocol || 'http';
-                const location = `${protocol}://${host}/drive/v3/files/${fileId}?alt=media`;
-
-                return {
-                    contentId: part.contentId,
-                    statusCode: 302,
-                    headers: { 'Location': location },
-                    body: null // No body for 302 usually, or empty
-                };
-            }
-
-            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(file)) };
-        }
-
-        // GET Files List
-        if (part.method === 'GET' && filesListMatch && !fileIdMatch) {
-            const files = driveStore.listFiles();
-            return {
-                contentId: part.contentId,
-                statusCode: 200,
-                body: select({
-                    kind: "drive#fileList",
-                    incompleteSearch: false,
-                    files: files.map(toV3File)
-                })
-            };
-        }
-
-        // GET About
-        if (part.method === 'GET' && aboutMatch) {
-            const about = driveStore.getAbout();
-            return {
-                contentId: part.contentId,
-                statusCode: 200,
-                body: {
-                    kind: "drive#about",
-                    ...about
-                }
-            };
-        }
-
-
-        // POST Create File (Standard)
-        if (part.method === 'POST' && filesListMatch) {
-            if (!part.body || !part.body.name) {
-                return { contentId: part.contentId, statusCode: 400, body: { error: { code: 400, message: 'Name required' } } };
-            }
-            const newFile = driveStore.createFile({
-                name: part.body.name,
-                mimeType: part.body.mimeType,
-                parents: part.body.parents
-            });
-            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(newFile)) };
-        }
-
-        if (part.method === 'PATCH' && fileIdMatch) {
-            const fileId = fileIdMatch[1];
-            const updated = driveStore.updateFile(fileId, part.body);
-            if (!updated) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
-            return { contentId: part.contentId, statusCode: 200, body: select(toV3File(updated)) };
-        }
-
-        if (part.method === 'DELETE' && fileIdMatch) {
-            const fileId = fileIdMatch[1];
-            const deleted = driveStore.deleteFile(fileId);
-            if (!deleted) return { contentId: part.contentId, statusCode: 404, body: fileNotFoundV3Body(fileId) };
-            return { contentId: part.contentId, statusCode: 204 }; // No body
-        }
-
-        return { contentId: part.contentId, statusCode: 404, body: { error: { message: "Not handler found for batch request url " + part.url } } };
-
-    } catch (e: any) {
-        return { contentId: part.contentId, statusCode: 500, body: { error: { message: e.message } } };
+    lines.push('', `HTTP/1.1 ${status} ${STATUS_CODES[status] || ''}`);
+    lines.push(`Date: ${new Date().toUTCString()}`);
+    for (const [key, name] of Object.entries(HEADER_NAMES)) {
+        if (headers[key] && (key !== 'content-type' || body.length > 0)) lines.push(`${name}: ${headers[key]}`);
     }
+    if (body.length > 0) {
+        lines.push(`Content-Length: ${headers.location ? 0 : body.length}`);
+    }
+    return Buffer.concat([Buffer.from(lines.join('\r\n') + '\r\n\r\n'), body, Buffer.from('\r\n')]);
 }
 
-function buildMultipartResponse(responses: BatchResponse[], boundary: string): string {
+export const createBatchHandler = (api: Express, version: ApiVersion) => async (req: Request, res: Response) => {
+    const boundary = /^multipart\/.*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(req.get('content-type') || '');
+    if (!boundary) {
+        throw new BatchError('Failed to get multipart boundary.');
+    }
+    const parts = parseBatch(req.rawBody?.toString() || '', boundary[1] || boundary[2]);
+    res.locals.batchMethods = parts.map(part => part.method);
+
+    const responseBoundary = `batch_${crypto.randomBytes(24).toString('base64url')}`;
     // The real API sends an empty line before the first boundary
-    let output = '\r\n';
-
-    for (const response of responses) {
-        output += `--${boundary}\r\n`;
-        output += `Content-Type: application/http\r\n`;
-        if (response.contentId) {
-            // '<item-0>' is answered with '<response-item-0>'
-            output += `Content-ID: ${response.contentId.replace(/^<?/, '$&response-')}\r\n`;
-        }
-        output += `\r\n`;
-
-        const body = response.body ? JSON.stringify(response.body, null, 2) + '\n' : '';
-        output += `HTTP/1.1 ${response.statusCode} ${STATUS_CODES[response.statusCode] || ''}\r\n`;
-        if (body) {
-            output += `Content-Type: application/json; charset=UTF-8\r\n`;
-        }
-        output += `Content-Length: ${Buffer.byteLength(body)}\r\n`;
-
-        if (response.headers) {
-            for (const [key, value] of Object.entries(response.headers)) {
-                output += `${key}: ${value}\r\n`;
-            }
-        }
-        output += `\r\n${body}\r\n`;
+    const chunks: Buffer[] = [Buffer.from('\r\n')];
+    for (const part of parts) {
+        chunks.push(Buffer.from(`--${responseBoundary}\r\n`), formatPart(part, await runPart(api, part, req, version)));
     }
+    chunks.push(Buffer.from(`--${responseBoundary}--\r\n`));
 
-    output += `--${boundary}--\r\n`;
-    return output;
-}
+    res.setHeader('Content-Type', `multipart/mixed; boundary=${responseBoundary}`);
+    res.end(Buffer.concat(chunks));
+};
 
-function parseMultipart(body: string, boundary: string): BatchPart[] {
-    const parts: BatchPart[] = [];
-    // Split by --boundary
-    // Note: The last part ends with --boundary--
-    const rawParts = body.split(`--${boundary}`);
-
-    for (const rawPart of rawParts) {
-        // Skip empty or end parts
-        if (rawPart.trim() === '' || rawPart.trim() === '--') continue;
-
-        // Parse outer headers
-        const sections = rawPart.trim().split(/\r?\n\r?\n/);
-        const headersSection = sections[0];
-        const rest = sections.slice(1);
-
-        let contentId = '';
-        const headerLines = headersSection.split(/\r?\n/);
-        for (const line of headerLines) {
-            if (line.toLowerCase().startsWith('content-id:')) {
-                contentId = line.split(':')[1].trim();
-            }
-        }
-
-        const httpContent = rest.join('\r\n\r\n'); // Reconstruct body if multiple parts? 
-
-        if (!httpContent && sections.length < 2) continue; // No body?
-
-        // Ideally, httpContent is the rest. 
-        // But if we split by double newline, we might have split the inner body too.
-        // Better: Find first double newline index manually.
-
-        // ... (Rewriting loop to be safer)
-
-        const firstDoubleNewline = rawPart.indexOf('\r\n\r\n');
-        const firstDoubleNewlineLF = rawPart.indexOf('\n\n');
-
-        let splitIndex = -1;
-        let splitLen = 0;
-
-        if (firstDoubleNewline !== -1) {
-            splitIndex = firstDoubleNewline;
-            splitLen = 4;
-        } else if (firstDoubleNewlineLF !== -1) {
-            splitIndex = firstDoubleNewlineLF;
-            splitLen = 2;
-        }
-
-        if (splitIndex === -1) continue;
-
-        const headersStr = rawPart.substring(0, splitIndex).trim();
-        const bodyStr = rawPart.substring(splitIndex + splitLen); // No trim on body?
-
-        // Parse outer headers
-        const hLines = headersStr.split(/\r?\n/);
-        for (const line of hLines) {
-            if (line.toLowerCase().startsWith('content-id:')) {
-                contentId = line.split(':')[1].trim();
-            }
-        }
-
-        if (!bodyStr) continue;
-
-        // Inner HTTP part
-        // Same logic for inner split
-        const innerSplitIndexCRLF = bodyStr.indexOf('\r\n\r\n');
-        const innerSplitIndexLF = bodyStr.indexOf('\n\n');
-
-        let innerSplitIndex = -1;
-        let innerSplitLen = 0;
-
-        if (innerSplitIndexCRLF !== -1) {
-            innerSplitIndex = innerSplitIndexCRLF;
-            innerSplitLen = 4;
-        } else if (innerSplitIndexLF !== -1 && (innerSplitIndexCRLF === -1 || innerSplitIndexLF < innerSplitIndexCRLF)) {
-            innerSplitIndex = innerSplitIndexLF;
-            innerSplitLen = 2;
-        }
-
-        // If NO header terminator found in inner body, maybe no headers? (But request line exists)
-        // Request line is mandatory.
-
-        let requestLine = '';
-        let innerHeadersStr = '';
-        let httpBody = '';
-
-        if (innerSplitIndex !== -1) {
-            const head = bodyStr.substring(0, innerSplitIndex);
-            httpBody = bodyStr.substring(innerSplitIndex + innerSplitLen);
-            const lines = head.split(/\r?\n/);
-            requestLine = lines[0];
-            innerHeadersStr = lines.slice(1).join('\n');
-        } else {
-            // Maybe no body? Just headers?
-            const lines = bodyStr.trim().split(/\r?\n/);
-            requestLine = lines[0];
-            innerHeadersStr = lines.slice(1).join('\n');
-            httpBody = '';
-        }
-
-        const [method, url] = requestLine.split(' ');
-
-        // Parse inner headers
-        const headers: Record<string, string> = {};
-        const innerHLines = innerHeadersStr.split(/\r?\n/);
-        for (const line of innerHLines) {
-            const [key, ...value] = line.split(':');
-            if (key) headers[key.toLowerCase()] = value.join(':').trim();
-        }
-
-        let parsedBody;
-        if (httpBody && httpBody.trim()) {
-            try {
-                parsedBody = JSON.parse(httpBody);
-            } catch {
-                parsedBody = httpBody;
-            }
-        }
-
-        // Clean URL (remove prefix if present, though clients usually send relative path)
-        // Ensure /drive/v3/files...
-
-        parts.push({
-            contentId,
-            method,
-            url,
-            headers,
-            body: parsedBody
-        });
-    }
-
-    return parts;
-}
-
+export const isBatchError = (error: unknown): error is ApiError => error instanceof BatchError;

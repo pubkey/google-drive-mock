@@ -66,6 +66,8 @@ const server = startServer(3000, 'localhost', { simulateDelay: true });
 
 The times were measured once on the real API with small files. For example, reading metadata takes about 0.3 seconds, creating a file 0.7 seconds and uploading content 1.3 seconds. They vary randomly within the measured range and do not depend on the file size.
 
+With `simulateDelay`, trashing, restoring or deleting a folder also reaches the files inside of it only after some time (about 1.9, 2.3 and 0.7 seconds), like on the real API.
+
 ## Tech
 
 - TypeScript
@@ -93,6 +95,10 @@ To run tests against the real Google Drive API instead of the mock:
    ```bash
    npm test:real
    ```
+
+### Comparing the mock with the real API
+
+`npm run compare` sends the same requests (about 560) to the mock and to the real API, once from Node.js and once from Chromium, and writes every difference to the git-ignored folder `compare-results/`. It needs a `GDRIVE_TOKEN` with the scope `drive.file` and creates all files inside of one folder that is deleted at the end. Use `npm run compare -- --only=search,batch` to run only some sections.
 
 ## Contributing
 
