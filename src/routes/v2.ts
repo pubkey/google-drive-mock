@@ -1,15 +1,15 @@
 import * as crypto from 'crypto';
 import express, { Request, Response } from 'express';
-import { ApiError, ApiVersion, invalidParameter, sendJson } from '../errors';
+import { ApiError, ApiVersion, invalidParameter, notSupportedForAppDataContentsV2, sendJson } from '../errors';
 import { ResourceKind, sendResource, validateFields } from '../fields';
 import { findFiles, parseInteger } from '../list';
 import { getMimeTypeByName, parseCreateMetadata, parseJsonBody, parseUpdateMetadata } from '../metadata';
 import { checkPreconditions } from '../preconditions';
 import { toV2File, toV2ParentReference, userV2 } from '../resources';
-import { DriveFile, FileMetadata, driveStore, generateDriveFileId, getEtag } from '../store';
+import { DriveFile, FileMetadata, driveStore, getEtag } from '../store';
 import { AppConfig } from '../types';
 import { getBaseUrl, handleUpload, sendFile, sendMedia, sendNotModified } from '../uploads';
-import { getFileOrThrow, propagationDelays } from './common';
+import { getFileOrThrow, parseGeneratedIdsSpace, parseSpaces, propagationDelays } from './common';
 
 const VERSION: ApiVersion = 'v2';
 
@@ -50,11 +50,12 @@ export const createV2Router = (config: AppConfig) => {
 
     // Must come before /:fileId
     app.get('/drive/v2/files/generateIds', (req, res) => {
+        const space = parseGeneratedIdsSpace(req);
         const count = parseInteger(req.query.maxResults, 'max_results') ?? 10;
         sendResource(req, res, VERSION, 'other', {
             kind: 'drive#generatedIds',
-            space: req.query.space || 'drive',
-            ids: Array.from({ length: count }, generateDriveFileId)
+            space,
+            ids: driveStore.generateIds(count, space)
         });
     });
 
@@ -109,7 +110,7 @@ export const createV2Router = (config: AppConfig) => {
     });
 
     app.get('/drive/v2/files', validate('fileList'), (req, res) => {
-        const { files, nextPageToken } = findFiles(req, VERSION);
+        const { files, nextPageToken } = findFiles(req, VERSION, parseSpaces(req, VERSION));
         const url = baseUrl(req) + req.originalUrl;
         let nextLink: string | undefined;
         if (nextPageToken) {
@@ -143,7 +144,8 @@ export const createV2Router = (config: AppConfig) => {
         const result = driveStore.getChanges(
             String(req.query.pageToken || 1),
             parseInteger(req.query.maxResults, 'max_results') || 100,
-            req.query.includeDeleted !== 'false'
+            req.query.includeDeleted !== 'false',
+            parseSpaces(req, VERSION)
         );
         if (!result) throw invalidParameter('pageToken');
         sendList(req, res, 'changeList', {
@@ -205,7 +207,7 @@ export const createV2Router = (config: AppConfig) => {
 
     const getParent = (req: Request) => {
         const file = getFileOrThrow(req, VERSION);
-        const parentId = req.params.parentId === 'root' ? driveStore.rootId : String(req.params.parentId);
+        const parentId = driveStore.resolveId(String(req.params.parentId));
         if (!file.parents.includes(parentId)) {
             throw new ApiError(404, `${parentId} is not a parent of ${file.id}`, 'notFound', { location: 'parent', locationType: 'other' });
         }
@@ -234,7 +236,10 @@ export const createV2Router = (config: AppConfig) => {
     });
 
     app.delete('/drive/v2/files/:fileId/parents/:parentId', (req, res) => {
-        driveStore.updateFile(getParent(req).file, { parents: [driveStore.rootId] });
+        const { file } = getParent(req);
+        // Without parents, the file is moved to the root folder, which is in another space
+        if (file.space !== 'drive') throw notSupportedForAppDataContentsV2();
+        driveStore.updateFile(file, { parents: [driveStore.rootId] });
         res.status(204).end();
     });
 

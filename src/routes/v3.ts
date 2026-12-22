@@ -3,9 +3,9 @@ import { ApiError, ApiVersion, invalidParameter, requiredParameter } from '../er
 import { ResourceKind, sendResource, validateFields } from '../fields';
 import { findFiles, parseInteger } from '../list';
 import { parseCreateMetadata, getMimeTypeByName, parseJsonBody, parseUpdateMetadata } from '../metadata';
-import { getFileOrThrow, propagationDelays } from './common';
+import { getFileOrThrow, parseGeneratedIdsSpace, parseSpaces, propagationDelays } from './common';
 import { toV3File, userV3 } from '../resources';
-import { driveStore, generateDriveFileId } from '../store';
+import { driveStore } from '../store';
 import { AppConfig } from '../types';
 import { handleUpload, sendFile, sendMedia } from '../uploads';
 
@@ -32,7 +32,7 @@ export const createV3Router = (config: AppConfig) => {
     });
 
     app.get('/drive/v3/files', validate('fileList'), (req, res) => {
-        const { files, nextPageToken } = findFiles(req, VERSION);
+        const { files, nextPageToken } = findFiles(req, VERSION, parseSpaces(req, VERSION));
         sendResource(req, res, VERSION, 'fileList', {
             kind: 'drive#fileList',
             incompleteSearch: false,
@@ -49,11 +49,12 @@ export const createV3Router = (config: AppConfig) => {
 
     // Must come before /:fileId
     app.get('/drive/v3/files/generateIds', (req, res) => {
+        const space = parseGeneratedIdsSpace(req);
         const count = parseInteger(req.query.count, 'count') ?? 10;
         sendResource(req, res, VERSION, 'other', {
             kind: 'drive#generatedIds',
-            space: req.query.space || 'drive',
-            ids: Array.from({ length: count }, generateDriveFileId)
+            space,
+            ids: driveStore.generateIds(count, space)
         });
     });
 
@@ -105,7 +106,8 @@ export const createV3Router = (config: AppConfig) => {
         const result = driveStore.getChanges(
             String(req.query.pageToken),
             parseInteger(req.query.pageSize, 'page_size') || 100,
-            req.query.includeRemoved !== 'false'
+            req.query.includeRemoved !== 'false',
+            parseSpaces(req, VERSION)
         );
         if (!result) throw invalidParameter('pageToken');
         sendResource(req, res, VERSION, 'changeList', {

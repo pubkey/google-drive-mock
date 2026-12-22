@@ -55,10 +55,11 @@ export function toV3File(file: DriveFile): Resource {
         starred: file.starred,
         trashed: file.trashed,
         explicitlyTrashed: file.explicitlyTrashed,
-        parents: file.parents,
+        // The appDataFolder has no parents field
+        ...(file.parents.length > 0 && { parents: file.parents }),
         ...(file.properties && { properties: file.properties }),
         ...(file.appProperties && { appProperties: file.appProperties }),
-        spaces: ['drive'],
+        spaces: [file.space],
         version: String(file.version),
         ...(!isFolder && { webContentLink: links.content }),
         webViewLink: links.view,
@@ -139,12 +140,12 @@ export function toV2File(file: DriveFile, baseUrl: string): Resource {
         owners: [userV2()],
         lastModifyingUserName: NAME,
         lastModifyingUser: userV2(),
-        spaces: ['drive'],
+        spaces: [file.space],
         editable: true,
         copyable: !isFolder,
         writersCanShare: true,
         shared: false,
         explicitlyTrashed: file.explicitlyTrashed,
-        appDataContents: false
+        appDataContents: file.space === 'appDataFolder'
     };
 }

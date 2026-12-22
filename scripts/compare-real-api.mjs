@@ -6,8 +6,11 @@
  *   npm run compare -- mock    (only the mock, needs no token)
  *   npm run compare -- --only=search,batch    (only some sections)
  *
- * Requires a GDRIVE_TOKEN with the scope drive.file in the .ENV file.
- * All files are created inside of one new folder that is deleted at the end.
+ * Requires a GDRIVE_TOKEN with the scopes drive.file and drive.appdata in the .ENV file.
+ * All files are created inside of one new folder that is deleted at the end,
+ * the files in the appDataFolder are deleted one by one.
+ * The appdata section also uses the optional tokens of SCOPE_TOKENS, which must be
+ * from the same OAuth client, to compare the errors of other scopes.
  * The results are written to the git-ignored folder compare-results/.
  */
 import fs from 'fs';
@@ -24,7 +27,7 @@ const outDir = path.join(root, 'compare-results');
 /**
  * Runs in Node.js and, as a string, in the browser. Must not use anything from outside.
  */
-async function probe({ base, token, only }) {
+async function probe({ base, token, only, scopeTokens = {} }) {
     const isBrowser = typeof window !== 'undefined';
     const results = {};
     const known = new Map();
@@ -40,7 +43,7 @@ async function probe({ base, token, only }) {
     const clean = value => JSON.parse(JSON.stringify(value, (k, v) => PRIVATE.includes(k) ? '<private>' : v) ?? 'null');
 
     async function call(name, method, url, body, headers = {}, opt = {}) {
-        const h = { ...(opt.noAuth ? {} : { Authorization: `Bearer ${token}` }), ...headers };
+        const h = { ...(opt.noAuth ? {} : { Authorization: `Bearer ${opt.token || token}` }), ...headers };
         if (body !== undefined && typeof body === 'object' && !(body instanceof Uint8Array)) {
             body = JSON.stringify(body);
             h['Content-Type'] ??= 'application/json';
@@ -723,6 +726,306 @@ async function probe({ base, token, only }) {
             note('5 seconds after deleting a folder', await flags());
             await call('delete folder again', 'DELETE', `/drive/v3/files/${D}`);
             await call('create in a deleted folder', 'POST', '/drive/v3/files', { name: 'new', parents: [D] });
+        },
+
+        /**
+         * The hidden folder of the app. Everything that is created in it is deleted at the end,
+         * because deleting the test folder does not delete it.
+         * scopeTokens runs some requests with tokens that have other scopes.
+         */
+        async appdata() {
+            const A = 'appDataFolder';
+            const created = [];
+            const keep = (r, name) => { const id = r?.json?.id; if (id && !created.includes(id)) { label(id, name); created.push(id); } return r; };
+            const n = name => `${name}-${run}`;
+            const inA = (extra = {}) => ({ parents: [A], ...extra });
+            const multipart = (meta, content) => `--b1\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--b1\r\nContent-Type: application/json\r\n\r\n${content}\r\n--b1--`;
+            const MP = { 'Content-Type': 'multipart/related; boundary=b1' };
+            const ofRun = items => items?.filter(f => (f.name || f.title || '').includes(run)).map(f => normalize(f.name || f.title)).sort();
+            const list = async (name, params, { v2 = false, opt = {} } = {}) => {
+                const r = await call('', 'GET', `/drive/${v2 ? 'v2' : 'v3'}/files?${params}&${v2 ? 'maxResults' : 'pageSize'}=1000`, undefined, {}, opt);
+                const items = r.json?.files || r.json?.items;
+                results[name] = { request: normalize(`${v2 ? 'v2 ' : ''}${decodeURIComponent(params)}`), status: r.status, value: items ? ofRun(items) : clean(r.json ?? r.text.slice(0, 300)) };
+                if (!items) results[name].value = JSON.parse(normalize(JSON.stringify(results[name].value)));
+                return r;
+            };
+            const part = (line, body) => 'Content-Type: application/http\r\n\r\n' + line + '\r\n' + (body ? `Content-Type: application/json\r\n\r\n${JSON.stringify(body)}\r\n` : '\r\n');
+            const batch = async (name, parts, version = 'v3') => {
+                const r = await call(name, 'POST', `/batch/drive/${version}`, parts.map(p => `--b1\r\n${p}`).join('') + '--b1--', { 'Content-Type': 'multipart/mixed; boundary=b1' });
+                const boundary = r.headers['content-type']?.split('boundary=')[1];
+                if (boundary && results[name]) results[name].body = normalize(r.text.split(boundary).join('<boundary>')).replace(/^Date: .*$/gm, 'Date: <date>').replace(/^Expires: .*$/gm, 'Expires: <date>').slice(0, 8000);
+                return r;
+            };
+            const state = async id => {
+                const r = await call('', 'GET', `/drive/v3/files/${id}?fields=parents,spaces,trashed`);
+                return r.status === 200 ? r.json : r.status;
+            };
+            const startToken = (await call('', 'GET', '/drive/v3/changes/startPageToken')).json?.startPageToken;
+            try {
+                // The folder itself
+                const root = await call('appdata v3 get alias', 'GET', `/drive/v3/files/${A}`);
+                const AID = root.json?.id && root.json.id !== A ? label(root.json.id, 'appdata') : undefined;
+                note('appdata id is well formed', AID ? /^[01][A-Za-z0-9_-]{18,}$/.test(AID) : null);
+                note('appdata id length and prefix', AID ? { length: AID.length, prefix: AID.slice(0, 2) } : null);
+                await call('appdata v3 get alias fields=*', 'GET', `/drive/v3/files/${A}?fields=*`);
+                await call('appdata v3 get alias download', 'GET', `/drive/v3/files/${A}?alt=media`);
+                await call('appdata v3 get lowercase alias', 'GET', `/drive/v3/files/appdatafolder`);
+                await call('appdata v2 get alias', 'GET', `/drive/v2/files/${A}`);
+                await call('appdata v2 get alias fields', 'GET', `/drive/v2/files/${A}?fields=id,title,mimeType,parents,spaces,appDataContents,labels`);
+                await call('appdata v2 parents of alias', 'GET', `/drive/v2/files/${A}/parents`);
+                if (AID) {
+                    await call('appdata v3 get real id', 'GET', `/drive/v3/files/${AID}?fields=id,name,mimeType,parents,spaces,trashed`);
+                    await call('appdata v2 get real id', 'GET', `/drive/v2/files/${AID}?fields=id,title,mimeType,parents,spaces,appDataContents`);
+                }
+                await call('appdata v3 empty patch of alias', 'PATCH', `/drive/v3/files/${A}?fields=id,name`, {});
+                await call('appdata v3 generateIds', 'GET', `/drive/v3/files/generateIds?count=1&space=${A}&fields=kind,space`);
+                await call('appdata v3 generateIds unknown space', 'GET', '/drive/v3/files/generateIds?count=1&space=foo&fields=kind,space');
+                await call('appdata v2 generateIds', 'GET', `/drive/v2/files/generateIds?maxResults=1&space=${A}&fields=kind,space`);
+
+                // Creating with the alias, with the id and in sub folders
+                const fields3 = 'fields=id,name,mimeType,parents,spaces';
+                const fields2 = 'fields=id,title,mimeType,parents(id,isRoot),spaces,appDataContents';
+                const f1 = keep(await call('appdata v3 create', 'POST', `/drive/v3/files?${fields3}`, inA({ name: n('a.json'), mimeType: 'application/json' })), 'a')?.json?.id;
+                const sub = keep(await call('appdata v3 create folder', 'POST', `/drive/v3/files?${fields3}`, inA({ name: n('sub'), mimeType: FOLDER })), 'sub')?.json?.id;
+                const m = keep(await call('appdata v3 multipart', 'POST', `/upload/drive/v3/files?uploadType=multipart&${fields3},size`, multipart(inA({ name: n('m.json') }), '{"m":1}'), MP), 'm')?.json?.id;
+                keep(await call('appdata v3 media upload', 'POST', `/upload/drive/v3/files?uploadType=media&${fields3}`, '{"m":0}', JSON_TYPE), 'media');
+                const v2file = keep(await call('appdata v2 create', 'POST', `/drive/v2/files?${fields2}`, { title: n('v2.json'), parents: [{ id: A }] }), 'v2')?.json?.id;
+                keep(await call('appdata v2 multipart', 'POST', `/upload/drive/v2/files?uploadType=multipart&${fields2}`, multipart({ title: n('m2.json'), parents: [{ id: A }] }, '{"m":2}'), MP), 'm2');
+                for (const [version, url, meta] of [
+                    ['v3', `/upload/drive/v3/files?uploadType=resumable&${fields3}`, inA({ name: n('r.txt') })],
+                    ['v2', `/upload/drive/v2/files?uploadType=resumable&${fields2}`, { title: n('r2.txt'), parents: [{ id: A }] }]
+                ]) {
+                    const init = await call(`appdata resumable ${version} start`, 'POST', url, meta, { 'X-Upload-Content-Type': 'text/plain' });
+                    if (results[`appdata resumable ${version} start`]?.headers?.location) results[`appdata resumable ${version} start`].headers.location = '<location>';
+                    if (init.headers.location) keep(await call(`appdata resumable ${version} upload`, 'PUT', init.headers.location, 'hello', {}, { noAuth: true }), `r${version}`);
+                }
+                let deep;
+                if (sub) {
+                    deep = keep(await call('appdata v3 create in sub folder', 'POST', `/drive/v3/files?${fields3}`, { name: n('deep.json'), parents: [sub] }), 'deep')?.json?.id;
+                    keep(await call('appdata v3 create folder in sub folder', 'POST', `/drive/v3/files?${fields3}`, { name: n('subsub'), parents: [sub], mimeType: FOLDER }), 'subsub');
+                    keep(await call('appdata v2 create in sub folder', 'POST', `/drive/v2/files?${fields2}`, { title: n('deep2.json'), parents: [{ id: sub }] }), 'deep2');
+                }
+                if (AID) {
+                    keep(await call('appdata v3 create with the real id', 'POST', `/drive/v3/files?${fields3}`, { name: n('real.json'), parents: [AID] }), 'real');
+                    keep(await call('appdata v2 create with the real id', 'POST', `/drive/v2/files?${fields2}`, { title: n('real2.json'), parents: [{ id: AID }] }), 'real2');
+                }
+                keep(await call('appdata v3 create with alias and drive folder', 'POST', `/drive/v3/files?${fields3}`, { name: n('two.json'), parents: [A, F] }), 'two');
+                keep(await call('appdata v3 create with lowercase alias', 'POST', `/drive/v3/files?${fields3}`, { name: n('lower.json'), parents: ['appdatafolder'] }), 'lower');
+                const D = keep(await call('', 'POST', `/drive/v3/files?${fields3}`, { name: n('drive.json'), parents: [F] }), 'drivefile')?.json?.id;
+                const DF = keep(await call('', 'POST', `/drive/v3/files?${fields3}`, { name: n('drivefolder'), parents: [F], mimeType: FOLDER }), 'drivefolder')?.json?.id;
+                if (DF) keep(await call('appdata v3 create in appdata and drive folder', 'POST', `/drive/v3/files?${fields3}`, { name: n('mixed.json'), parents: [DF, A] }), 'mixed');
+
+                if (f1) {
+                    await call('appdata v3 get file fields=*', 'GET', `/drive/v3/files/${f1}?fields=*`);
+                    await call('appdata v2 get file', 'GET', `/drive/v2/files/${f1}`);
+                    await call('appdata v2 parents of file', 'GET', `/drive/v2/files/${f1}/parents`);
+                    await call('appdata v2 alias parent of file', 'GET', `/drive/v2/files/${f1}/parents/${A}`);
+                }
+                if (sub) await call('appdata v3 get folder fields=*', 'GET', `/drive/v3/files/${sub}?fields=*`);
+                if (deep) await call('appdata v3 get file in sub folder', 'GET', `/drive/v3/files/${deep}?fields=id,parents,spaces`);
+
+                // Listing, wait until the search index has the files
+                const q = (query, extra = '') => `q=${enc(query)}${extra}`;
+                for (let i = 0; i < 40; i++) {
+                    const r = await call('', 'GET', `/drive/v3/files?${q(`'${A}' in parents`)}&spaces=${A}&pageSize=1000`);
+                    const r2 = await call('', 'GET', `/drive/v3/files?spaces=${A}&pageSize=1000`);
+                    if ((r.json?.files || []).some(f => f.id === f1) && (r2.json?.files || []).some(f => f.id === deep)) break;
+                    await sleep(500);
+                }
+                for (const [v, v2] of [['v3', false], ['v2', true]]) {
+                    const L = (name, params) => list(`appdata ${v} list ${name}`, params, { v2 });
+                    await L('alias in parents, spaces=appDataFolder', `${q(`'${A}' in parents`)}&spaces=${A}`);
+                    await L('alias in parents and trashed = false, spaces=appDataFolder', `${q(`'${A}' in parents and trashed = false`)}&spaces=${A}`);
+                    await L('spaces=appDataFolder without q', `spaces=${A}`);
+                    await L('alias in parents without spaces', q(`'${A}' in parents`));
+                    await L('alias in parents, spaces=drive', `${q(`'${A}' in parents`)}&spaces=drive`);
+                    await L('alias in parents, spaces=drive,appDataFolder', `${q(`'${A}' in parents`)}&spaces=drive,${A}`);
+                    await L('alias in parents, spaces=appDataFolder,drive', `${q(`'${A}' in parents`)}&spaces=${A},drive`);
+                    await L('spaces=drive,appDataFolder without q', `spaces=drive,${A}`);
+                    await L('spaces=drive without q', 'spaces=drive');
+                    await L('without q and spaces', '');
+                    await L('name of an appdata file', q(`name = '${n('a.json')}'`));
+                    await L('name of an appdata file, spaces=appDataFolder', `${q(`name = '${n('a.json')}'`)}&spaces=${A}`);
+                    await L('name of an appdata file, spaces=drive', `${q(`name = '${n('a.json')}'`)}&spaces=drive`);
+                    await L('drive folder in parents, spaces=appDataFolder', `${q(`'${F}' in parents`)}&spaces=${A}`);
+                    await L('drive folder in parents, spaces=drive,appDataFolder', `${q(`'${F}' in parents`)}&spaces=drive,${A}`);
+                    await L('root in parents, spaces=appDataFolder', `${q("'root' in parents")}&spaces=${A}`);
+                    await L('alias or drive folder in parents, spaces=drive,appDataFolder', `${q(`'${A}' in parents or '${F}' in parents`)}&spaces=drive,${A}`);
+                    await L('not alias in parents, spaces=appDataFolder', `${q(`not '${A}' in parents`)}&spaces=${A}`);
+                    await L('folders, spaces=appDataFolder', `${q(`mimeType = '${FOLDER}'`)}&spaces=${A}`);
+                    await L('lowercase alias, spaces=appDataFolder', `${q("'appdatafolder' in parents")}&spaces=${A}`);
+                    await L('spaces=appdatafolder', `${q(`'${A}' in parents`)}&spaces=appdatafolder`);
+                    await L('spaces=foo', `${q(`'${A}' in parents`)}&spaces=foo`);
+                    await L('spaces=photos', 'spaces=photos');
+                    await L('spaces empty', `${q(`'${A}' in parents`)}&spaces=`);
+                    await L('spaces=appDataFolder orderBy createdTime', `${q(`'${A}' in parents and trashed = false`)}&spaces=${A}&orderBy=${v2 ? 'createdDate' : 'createdTime'} asc`);
+                    if (AID) {
+                        await L('real id in parents, spaces=appDataFolder', `${q(`'${AID}' in parents`)}&spaces=${A}`);
+                        await L('real id in parents without spaces', q(`'${AID}' in parents`));
+                    }
+                    if (sub) {
+                        await L('sub folder in parents, spaces=appDataFolder', `${q(`'${sub}' in parents`)}&spaces=${A}`);
+                        await L('sub folder in parents without spaces', q(`'${sub}' in parents`));
+                        await L('sub folder in parents, spaces=drive', `${q(`'${sub}' in parents`)}&spaces=drive`);
+                        await L('name in sub folder, spaces=appDataFolder', `${q(`name = '${n('deep.json')}' and '${sub}' in parents and trashed = false`)}&spaces=${A}`);
+                        await L('folder by name in alias, spaces=appDataFolder', `${q(`name = '${n('sub')}' and '${A}' in parents and trashed = false and mimeType = '${FOLDER}'`)}&spaces=${A}`);
+                    }
+                }
+                await list('appdata v3 list fields of files', `${q(`'${A}' in parents`)}&spaces=${A}&fields=files(name,parents,spaces)`);
+                const withFields = await call('', 'GET', `/drive/v3/files?${q(`'${A}' in parents`)}&spaces=${A}&fields=files(name,parents,spaces)&pageSize=1000`);
+                note('appdata v3 list parents and spaces', withFields.json?.files?.filter(f => f.name.includes(run)).map(f => ({ name: f.name, parents: f.parents, spaces: f.spaces })).sort((a, b) => a.name < b.name ? -1 : 1));
+                await call('appdata v3 list pageToken', 'GET', `/drive/v3/files?${q(`'${A}' in parents`)}&spaces=${A}&pageSize=1&fields=nextPageToken,files(kind)`);
+
+                // Writing
+                if (f1) {
+                    const before = await metaV3(f1);
+                    const before2 = await metaV2(f1);
+                    await sleep(1100);
+                    await call('appdata v3 patch rename', 'PATCH', `/drive/v3/files/${f1}?fields=name,parents,spaces,version`, { name: n('a2.json') });
+                    await call('appdata v3 upload media', 'PATCH', `/upload/drive/v3/files/${f1}?uploadType=media&fields=size,parents,spaces`, '{"x":1}', JSON_TYPE);
+                    await call('appdata v3 download', 'GET', `/drive/v3/files/${f1}?alt=media`);
+                    await call('appdata v2 download', 'GET', `/drive/v2/files/${f1}?alt=media`);
+                    const after = await metaV3(f1);
+                    note('appdata modifiedTime and version change on writes', { modifiedTime: before?.modifiedTime !== after?.modifiedTime, version: before?.version !== after?.version });
+                    await call('appdata v2 PATCH If-Match old', 'PATCH', `/drive/v2/files/${f1}?fields=title`, { title: n('x.json') }, { 'If-Match': before2?.etag });
+                    await call('appdata v2 PATCH If-Match current', 'PATCH', `/drive/v2/files/${f1}?fields=title`, { title: n('a3.json') }, { 'If-Match': (await metaV2(f1))?.etag });
+                    await put('appdata v2 PUT media If-Match old', f1, '{"y":1}', { 'If-Match': before2?.etag });
+                    await put('appdata v2 PUT media If-Match current', f1, '{"y":2}', { 'If-Match': (await metaV2(f1))?.etag });
+                    await call('appdata v2 PUT metadata', 'PUT', `/drive/v2/files/${f1}?fields=title,parents(id),spaces`, { title: n('a4.json') });
+                    await call('appdata v2 get etag after writes', 'GET', `/drive/v2/files/${f1}?fields=etag,title,modifiedDate`);
+                    await call('appdata v3 trash', 'PATCH', `/drive/v3/files/${f1}?fields=trashed,explicitlyTrashed,parents,spaces`, { trashed: true });
+                    await list('appdata v3 list after trash, trashed = false', `${q(`'${A}' in parents and trashed = false`)}&spaces=${A}`);
+                    await list('appdata v3 list after trash, trashed = true', `${q(`'${A}' in parents and trashed = true`)}&spaces=${A}`);
+                    await call('appdata v3 untrash', 'PATCH', `/drive/v3/files/${f1}?fields=trashed,explicitlyTrashed`, { trashed: false });
+                    await call('appdata v2 trash', 'POST', `/drive/v2/files/${f1}/trash?fields=labels/trashed`);
+                    await call('appdata v2 untrash', 'POST', `/drive/v2/files/${f1}/untrash?fields=labels/trashed`);
+                    if (sub) {
+                        await call('appdata v3 move into sub folder', 'PATCH', `/drive/v3/files/${f1}?addParents=${sub}&removeParents=${A}&fields=parents,spaces`, {});
+                        await call('appdata v3 move back with the alias', 'PATCH', `/drive/v3/files/${f1}?addParents=${A}&removeParents=${sub}&fields=parents,spaces`, {});
+                        await call('appdata v2 move into sub folder', 'PATCH', `/drive/v2/files/${f1}?fields=parents(id)`, { parents: [{ id: sub }] });
+                        await call('appdata v2 move back with the alias', 'PATCH', `/drive/v2/files/${f1}?fields=parents(id)`, { parents: [{ id: A }] });
+                    }
+                    keep(await call('appdata v3 copy without parents', 'POST', `/drive/v3/files/${f1}/copy?${fields3}`, {}), 'copy');
+                    keep(await call('appdata v3 copy into drive folder', 'POST', `/drive/v3/files/${f1}/copy?${fields3}`, { parents: [F] }), 'copytodrive');
+                    keep(await call('appdata v2 copy without parents', 'POST', `/drive/v2/files/${f1}/copy?${fields2}`, {}), 'copy2');
+                }
+
+                // Moving between the spaces, the state is checked because an error may still change something
+                if (D) {
+                    await call('appdata v3 move drive file into appdata', 'PATCH', `/drive/v3/files/${D}?addParents=${A}&removeParents=${F}&fields=parents,spaces`, {});
+                    note('appdata drive file after v3 move', await state(D));
+                    await call('appdata v3 add appdata parent to drive file', 'PATCH', `/drive/v3/files/${D}?addParents=${A}&fields=parents,spaces`, {});
+                    await call('appdata v2 move drive file into appdata', 'PATCH', `/drive/v2/files/${D}?fields=parents(id),spaces`, { parents: [{ id: A }] });
+                    await call('appdata v2 insert appdata parent to drive file', 'POST', `/drive/v2/files/${D}/parents?fields=id`, { id: A });
+                    note('appdata drive file after all moves', await state(D));
+                    keep(await call('appdata v3 copy drive file into appdata', 'POST', `/drive/v3/files/${D}/copy?${fields3}`, inA({ name: n('copyfromdrive.json') })), 'copyfromdrive');
+                }
+                if (m) {
+                    await call('appdata v3 move appdata file into drive', 'PATCH', `/drive/v3/files/${m}?addParents=${F}&removeParents=${A}&fields=parents,spaces`, {});
+                    note('appdata file after v3 move', await state(m));
+                    await call('appdata v3 remove alias parent', 'PATCH', `/drive/v3/files/${m}?removeParents=${A}&fields=parents,spaces`, {});
+                    note('appdata file after removing the parent', await state(m));
+                    await call('appdata v2 move appdata file into drive', 'PATCH', `/drive/v2/files/${m}?fields=parents(id),spaces`, { parents: [{ id: F }] });
+                    await call('appdata v2 delete alias parent', 'DELETE', `/drive/v2/files/${m}/parents/${A}`);
+                    note('appdata file after all moves', await state(m));
+                }
+                if (sub && DF) {
+                    await call('appdata v3 move appdata folder into drive folder', 'PATCH', `/drive/v3/files/${sub}?addParents=${DF}&removeParents=${A}&fields=parents,spaces`, {});
+                    await call('appdata v3 move drive folder into appdata folder', 'PATCH', `/drive/v3/files/${DF}?addParents=${sub}&removeParents=${F}&fields=parents,spaces`, {});
+                    await call('appdata v3 create in drive folder with an appdata folder', 'POST', `/drive/v3/files?${fields3}`, { name: n('x'), parents: [sub, DF] }).then(r => keep(r, 'x'));
+                }
+
+                // Batch
+                if (f1) {
+                    const b = await batch('appdata batch v3', [
+                        part(`GET /drive/v3/files/${A}?fields=id,name,mimeType,parents`),
+                        part(`GET /drive/v3/files/${f1}?fields=id,parents,spaces`),
+                        part(`POST /drive/v3/files?${fields3}`, inA({ name: n('batch.json') })),
+                        part(`PATCH /drive/v3/files/${f1}?fields=name`, { name: n('b.json') }),
+                        part(`GET /drive/v3/files?spaces=${A}&${q(`'${A}' in parents and name = '${n('b.json')}'`)}&fields=files(name)`),
+                        part(`GET /drive/v3/files?${q(`'${A}' in parents`)}&fields=files(name)`),
+                        part(`GET /drive/v3/files/${f1}?alt=media`)
+                    ]);
+                    for (const match of b.text.matchAll(/"id": "([^"]+)"/g)) {
+                        if (![AID, f1].includes(match[1]) && !created.includes(match[1])) { label(match[1], 'batchfile'); created.push(match[1]); }
+                    }
+                    await batch('appdata batch v2', [part(`GET /drive/v2/files/${A}?fields=id,title`), part(`GET /drive/v2/files?spaces=${A}&${q(`title = '${n('b.json')}'`)}&fields=items(title)`)], 'v2');
+                }
+
+                // Changes, they may need some time
+                const changed = id => created.includes(id) || id === AID;
+                const changes = async (name, params, v2 = false) => {
+                    const url = v2 ? `/drive/v2/changes?pageToken=${startToken}&maxResults=1000&${params}` : `/drive/v3/changes?pageToken=${startToken}&pageSize=1000&${params}`;
+                    const r = await call('', 'GET', url);
+                    const items = r.json?.changes || r.json?.items;
+                    results[name] = { request: normalize(`${url}`), status: r.status, value: items ? [...new Set(items.filter(c => changed(c.fileId)).map(c => normalize(c.fileId)))].sort() : clean(r.json ?? r.text.slice(0, 300)) };
+                    return r;
+                };
+                for (let i = 0; i < 20; i++) {
+                    const r = await call('', 'GET', `/drive/v3/changes?pageToken=${startToken}&pageSize=1000&spaces=${A}`);
+                    if ((r.json?.changes || []).some(c => c.fileId === f1)) break;
+                    await sleep(1000);
+                }
+                await changes('appdata changes v3 spaces=appDataFolder', `spaces=${A}`);
+                await changes('appdata changes v3 default spaces', '');
+                await changes('appdata changes v3 spaces=drive', 'spaces=drive');
+                await changes('appdata changes v3 spaces=drive,appDataFolder', `spaces=drive,${A}`);
+                await changes('appdata changes v3 spaces=foo', 'spaces=foo');
+                await changes('appdata changes v2 spaces=appDataFolder', `spaces=${A}`, true);
+                await changes('appdata changes v2 default spaces', '', true);
+                const fileOfChange = await call('', 'GET', `/drive/v3/changes?pageToken=${startToken}&pageSize=1000&spaces=${A}&fields=changes(fileId,removed,file(name,parents,spaces))`);
+                note('appdata changes v3 file of a change', fileOfChange.json?.changes?.filter(c => c.fileId === f1).slice(-1).map(c => JSON.parse(normalize(JSON.stringify(c)))));
+                await call('appdata startPageToken v3 spaces', 'GET', `/drive/v3/changes/startPageToken?spaces=${A}`);
+
+                // Tokens with other scopes
+                for (const [scope, other] of Object.entries(scopeTokens)) {
+                    if (!other) continue;
+                    const o = { token: other };
+                    const s = `appdata scope ${scope}`;
+                    await call(`${s} v3 get alias`, 'GET', `/drive/v3/files/${A}`, undefined, {}, o);
+                    if (f1) await call(`${s} v3 get file`, 'GET', `/drive/v3/files/${f1}?fields=id,parents,spaces`, undefined, {}, o);
+                    if (f1) await call(`${s} v3 download file`, 'GET', `/drive/v3/files/${f1}?alt=media`, undefined, {}, o);
+                    if (f1) await call(`${s} v2 get file`, 'GET', `/drive/v2/files/${f1}?fields=id`, undefined, {}, o);
+                    await list(`${s} v3 list alias in parents, spaces=appDataFolder`, `${q(`'${A}' in parents`)}&spaces=${A}`, { opt: o });
+                    await list(`${s} v3 list spaces=appDataFolder without q`, `spaces=${A}`, { opt: o });
+                    await list(`${s} v3 list alias in parents without spaces`, q(`'${A}' in parents`), { opt: o });
+                    await list(`${s} v3 list drive folder`, q(`'${F}' in parents`), { opt: o });
+                    await list(`${s} v2 list spaces=appDataFolder`, `${q(`'${A}' in parents`)}&spaces=${A}`, { v2: true, opt: o });
+                    keep(await call(`${s} v3 create in appdata`, 'POST', `/drive/v3/files?${fields3}`, inA({ name: n(`${scope}.json`) }), {}, o), `${scope}file`);
+                    keep(await call(`${s} v3 multipart in appdata`, 'POST', `/upload/drive/v3/files?uploadType=multipart&${fields3}`, multipart(inA({ name: n(`${scope}m.json`) }), '{}'), MP, o), `${scope}mfile`);
+                    keep(await call(`${s} v3 create in drive folder`, 'POST', `/drive/v3/files?${fields3}`, { name: n(`${scope}d.json`), parents: [F] }, {}, o), `${scope}dfile`);
+                    keep(await call(`${s} v3 create without parents`, 'POST', `/drive/v3/files?${fields3}`, { name: n(`${scope}r.json`) }, {}, o), `${scope}rfile`);
+                    if (f1) await call(`${s} v3 patch file`, 'PATCH', `/drive/v3/files/${f1}?fields=name`, { name: n('a5.json') }, {}, o);
+                    if (f1) await call(`${s} v2 put media`, 'PUT', `/upload/drive/v2/files/${f1}?uploadType=media&fields=id`, '{"s":1}', JSON_TYPE, o);
+                    await call(`${s} changes v3 spaces=appDataFolder`, 'GET', `/drive/v3/changes?pageToken=${startToken}&pageSize=1&spaces=${A}&fields=kind`, undefined, {}, o);
+                    await call(`${s} generateIds appDataFolder`, 'GET', `/drive/v3/files/generateIds?count=1&space=${A}&fields=space`, undefined, {}, o);
+                    await call(`${s} batch`, 'POST', '/batch/drive/v3', `--b1\r\n${part(`GET /drive/v3/files/${A}?fields=id`)}--b1--`, { 'Content-Type': 'multipart/mixed; boundary=b1' }, o)
+                        .then(r => { const b = r.headers['content-type']?.split('boundary=')[1]; if (b) results[`${s} batch`].body = normalize(r.text.split(b).join('<boundary>')).replace(/^Date: .*$/gm, 'Date: <date>').replace(/^Expires: .*$/gm, 'Expires: <date>'); });
+                    const victim = keep(await call('', 'POST', `/drive/v3/files?fields=id`, inA({ name: n(`${scope}victim.json`) })), `${scope}victim`)?.json?.id;
+                    if (victim) await call(`${s} v3 delete file`, 'DELETE', `/drive/v3/files/${victim}`, undefined, {}, o);
+                }
+
+                // Deleting
+                if (v2file) {
+                    await call('appdata v2 delete file', 'DELETE', `/drive/v2/files/${v2file}`);
+                    await call('appdata v3 get deleted file', 'GET', `/drive/v3/files/${v2file}?fields=id`);
+                }
+                if (sub) {
+                    // The folder may be in the drive folder if the move above worked
+                    await call('appdata v3 delete folder', 'DELETE', `/drive/v3/files/${sub}`);
+                    await sleep(3000);
+                    if (deep) await call('appdata v3 get file of a deleted folder', 'GET', `/drive/v3/files/${deep}?fields=id`);
+                }
+                if (f1) await call('appdata v3 delete file', 'DELETE', `/drive/v3/files/${f1}`);
+            } finally {
+                for (const id of [...created].reverse()) await call('', 'DELETE', `/drive/v3/files/${id}`);
+                // Also the files that were created by requests that were not expected to create them
+                const left = await call('', 'GET', `/drive/v3/files?spaces=${A}&pageSize=1000&fields=files(id,name)`);
+                const leftovers = (left.json?.files || []).filter(f => f.name.includes(run));
+                for (const f of leftovers) await call('', 'DELETE', `/drive/v3/files/${f.id}`);
+                const end = await call('', 'GET', `/drive/v3/files?spaces=${A}&pageSize=1000&fields=files(id,name)`);
+                note('appdata cleanup', { leftoversFound: leftovers.length, remaining: (end.json?.files || []).filter(f => f.name.includes(run)).length, status: end.status });
+            }
         }
     };
 
@@ -768,6 +1071,16 @@ export function comparable(entry) {
     }));
 }
 
+/** Tokens of the same OAuth client, used by the appdata section */
+const SCOPE_TOKENS = {
+    // https://www.googleapis.com/auth/drive.file
+    driveFile: 'GDRIVE_TOKEN_DRIVE_FILE',
+    // https://www.googleapis.com/auth/drive.appdata
+    appdataOnly: 'GDRIVE_TOKEN_APPDATA_ONLY',
+    // https://www.googleapis.com/auth/drive
+    drive: 'GDRIVE_TOKEN_DRIVE'
+};
+
 async function main() {
     const targets = process.argv.slice(2).filter(a => a === 'mock' || a === 'real');
     // Run only some sections: npm run compare -- --only=search,batch
@@ -776,6 +1089,11 @@ async function main() {
     dotenv.config({ path: path.join(root, '.ENV'), quiet: true });
     fs.mkdirSync(outDir, { recursive: true });
 
+    // Optional tokens with other scopes for the appdata section, the mock has no scopes
+    const scopeTokens = Object.fromEntries(Object.entries(SCOPE_TOKENS)
+        .map(([key, env]) => [key, (process.env[env] || '').trim()])
+        .filter(([, value]) => value));
+
     const { server, base } = await startMock();
     const page = http.createServer((req, res) => res.setHeader('Content-Type', 'text/html').end('<title>compare</title>'));
     await new Promise(r => page.listen(0, 'localhost', r));
@@ -783,8 +1101,8 @@ async function main() {
     try {
         await Promise.all(all.flatMap(target => ['node', 'browser'].map(async where => {
             const args = target === 'real'
-                ? { base: 'https://www.googleapis.com', token: (process.env.GDRIVE_TOKEN || '').trim(), only }
-                : { base, token: 'valid-token', only };
+                ? { base: 'https://www.googleapis.com', token: (process.env.GDRIVE_TOKEN || '').trim(), only, scopeTokens }
+                : { base, token: 'valid-token', only, scopeTokens: Object.fromEntries(Object.keys(scopeTokens).map(key => [key, 'valid-token'])) };
             let result;
             if (where === 'node') {
                 result = await probe(args);

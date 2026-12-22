@@ -23,7 +23,8 @@
             font-weight: bold;
         }
 
-        input[type="text"] {
+        input[type="text"],
+        select {
             width: 100%;
             padding: 8px;
             box-sizing: border-box;
@@ -87,6 +88,16 @@
         <input type="text" id="client-id" placeholder="YOUR_CLIENT_ID.apps.googleusercontent.com">
     </div>
 
+    <div class="form-group">
+        <label for="scopes">Scopes:</label>
+        <select id="scopes">
+            <option value="https://www.googleapis.com/auth/drive">drive (GDRIVE_TOKEN for npm run test:real)</option>
+            <option value="https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata">drive.file and drive.appdata (GDRIVE_TOKEN for npm run compare)</option>
+            <option value="https://www.googleapis.com/auth/drive.file">drive.file (GDRIVE_TOKEN_DRIVE_FILE for npm run compare)</option>
+            <option value="https://www.googleapis.com/auth/drive.appdata">drive.appdata (GDRIVE_TOKEN_APPDATA_ONLY for npm run compare)</option>
+        </select>
+    </div>
+
     <button id="login-btn" onclick="handleAuth()">Login to Google Drive</button>
 
     <div id="token-display">
@@ -126,7 +137,9 @@
 
             tokenClient = google.accounts.oauth2.initTokenClient({
                 client_id: clientId,
-                scope: 'https://www.googleapis.com/auth/drive',
+                scope: document.getElementById('scopes').value,
+                // Otherwise Google may add the scopes that were granted before
+                include_granted_scopes: false,
                 callback: (response) => {
                     if (response.error) {
                         alert('Error: ' + response.error);

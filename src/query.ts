@@ -229,7 +229,7 @@ class Parser {
             return () => value === 'me' || value === driveStoreUserEmail;
         }
         if (field.type !== 'parents') throw new SyntaxError();
-        const parentId = value === 'root' ? driveStore.rootId : value;
+        const parentId = driveStore.resolveId(value);
         if (!isWellFormedFileId(parentId) && !driveStore.getFile(parentId)) {
             // The real API does not tell the ID here
             throw fileNotFound(this.version, '');

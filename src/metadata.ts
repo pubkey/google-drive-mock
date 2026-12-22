@@ -1,6 +1,9 @@
 import { Request } from 'express';
-import { ApiError, ApiVersion, fieldNotWritable, fileNotFound } from './errors';
-import { DriveFile, FOLDER_MIME_TYPE, FileMetadata, driveStore, isWellFormedFileId } from './store';
+import {
+    ApiError, ApiVersion, fieldNotWritable, fileNeverWritable, fileNotFound,
+    notSupportedForAppDataContentsV2, notSupportedForAppDataFolderFiles
+} from './errors';
+import { DriveFile, FOLDER_MIME_TYPE, FileMetadata, Space, driveStore, isWellFormedFileId } from './store';
 
 const MAX_NAME_LENGTH = 10000;
 
@@ -91,16 +94,24 @@ const pick = (body: Record<string, unknown>, names: string[]) => {
  * Checks that the folders exist and returns their real IDs.
  */
 function resolveParents(ids: string[], version: ApiVersion): string[] {
-    return ids.map(id => {
-        if (id === 'root' || id === driveStore.rootId) return driveStore.rootId;
-        const parent = driveStore.getFile(id);
+    const parents = ids.map(id => {
+        const parentId = driveStore.resolveId(id);
+        if (parentId === driveStore.rootId) return parentId;
+        const parent = driveStore.getFile(parentId);
         if (!parent) throw fileNotFound(version, id);
         if (parent.mimeType !== FOLDER_MIME_TYPE) {
             throw new ApiError(403, 'The specified parent is not a folder.', 'parentNotAFolder');
         }
-        return id;
+        return parentId;
     });
+    // A file can not be in the drive space and in the appDataFolder at the same time
+    if (new Set(parents.map(id => driveStore.getSpaceOfFolder(id))).size > 1) {
+        throw notSupportedForAppDataFolderFiles();
+    }
+    return parents;
 }
+
+const getSpace = (parents: string[] | undefined): Space => driveStore.getSpaceOfFolder(parents?.[0] || driveStore.rootId);
 
 function parseCommonMetadata(body: Record<string, unknown>, version: ApiVersion): FileMetadata {
     return {
@@ -142,6 +153,10 @@ export function parseCreateMetadata(body: Record<string, unknown>, version: ApiV
         }
         metadata.parents = parents;
     }
+    // The IDs of generateIds can only be used in their space
+    if (metadata.id && !driveStore.isIdOfSpace(metadata.id, getSpace(metadata.parents))) {
+        throw notSupportedForAppDataFolderFiles();
+    }
     return metadata;
 }
 
@@ -155,6 +170,7 @@ export function parseUpdateMetadata(
     version: ApiVersion,
     hasContent: boolean
 ): FileMetadata {
+    if (driveStore.isAppDataFolder(file.id)) throw fileNeverWritable(version);
     const metadata = parseCommonMetadata(body, version);
     if (!hasContent) metadata.mimeType = undefined;
 
@@ -179,20 +195,26 @@ export function parseUpdateMetadata(
         }
         if (Array.isArray(body.parents) && body.parents.length > 0) {
             metadata.parents = resolveParents(body.parents.map(parent => String(isObject(parent) ? parent.id : parent)), version).slice(-1);
+            if (getSpace(metadata.parents) !== file.space) throw notSupportedForAppDataContentsV2();
         }
     }
 
     // A file has only one parent. Adding one replaces the old one, removing it moves the file to the root folder.
     const added = resolveParents(splitIds(req.query.addParents), version);
     const removed = splitIds(req.query.removeParents).map(id => {
-        if (id === 'root') return driveStore.rootId;
-        if (id !== driveStore.rootId && !driveStore.getFile(id)) throw fileNotFound(version, id);
-        return id;
+        const parentId = driveStore.resolveId(id);
+        if (parentId !== driveStore.rootId && !driveStore.getFile(parentId)) throw fileNotFound(version, id);
+        return parentId;
     });
+    let moved: string[] | undefined;
     if (added.length > 0) {
-        metadata.parents = added.slice(-1);
+        moved = added.slice(-1);
     } else if (file.parents.some(id => removed.includes(id))) {
-        metadata.parents = [driveStore.rootId];
+        moved = [driveStore.rootId];
+    }
+    if (moved) {
+        if (getSpace(moved) !== file.space) throw notSupportedForAppDataFolderFiles();
+        metadata.parents = moved;
     }
     return metadata;
 }

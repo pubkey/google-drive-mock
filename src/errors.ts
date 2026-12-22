@@ -155,3 +155,16 @@ export function sendJson(res: Response, body: unknown) {
     // Express would change the content type of a string
     res.send(Buffer.from(JSON.stringify(body, null, 2) + '\n'));
 }
+
+/** Files can not be moved between the drive space and the appDataFolder */
+export const notSupportedForAppDataFolderFiles = () =>
+    new ApiError(403, 'Method not supported for files within the Application Data folder.', 'notSupportedForAppDataFolderFiles');
+
+/** The same as notSupportedForAppDataFolderFiles, for the v2 parents field and the v2 parents endpoints */
+export const notSupportedForAppDataContentsV2 = () =>
+    new ApiError(403, 'Method not supported for appdata contents', 'forbidden', { location: 'appfolder', locationType: 'other' });
+
+/** The appDataFolder itself can not be changed */
+export const fileNeverWritable = (version: ApiVersion) => version === 'v2'
+    ? new ApiError(403, 'File not mutable', 'forbidden', { location: 'file.immutable', locationType: 'other' })
+    : new ApiError(403, 'This file is never writable.', 'fileNeverWritable');
