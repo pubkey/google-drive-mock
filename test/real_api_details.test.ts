@@ -443,7 +443,13 @@ describe('Details of the real Google Drive API', () => {
             expect(chunk.headers.get('access-control-allow-credentials')).toBe('true');
             const exposed = chunk.headers.get('access-control-expose-headers')!.split(', ');
             expect(exposed).toEqual(expect.arrayContaining(['Access-Control-Allow-Credentials', 'Access-Control-Expose-Headers', 'Range', 'X-GUploader-UploadID']));
-            expect((await call('DELETE', location, undefined, headers)).status).toBe(499);
+            // The 499 of a cancelled session has no CORS headers, so browsers can not read it
+            const cancel = call('DELETE', location, undefined, headers);
+            if (isBrowser) {
+                await expect(cancel).rejects.toThrow('Failed to fetch');
+            } else {
+                expect((await cancel).status).toBe(499);
+            }
         }, LONG);
 
         it('preflights of uploads', async () => {
