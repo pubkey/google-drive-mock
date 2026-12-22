@@ -2,7 +2,7 @@ import * as crypto from 'crypto';
 import { Request } from 'express';
 import { ApiError, ApiVersion, invalidParameter } from './errors';
 import { createQueryMatcher } from './query';
-import { DriveFile, FOLDER_MIME_TYPE, driveStore } from './store';
+import { DriveFile, FOLDER_MIME_TYPE, Space, driveStore } from './store';
 
 type Compare = (a: DriveFile, b: DriveFile) => number;
 
@@ -101,11 +101,11 @@ function getPageSize(req: Request, version: ApiVersion): number {
 /**
  * Runs the search of the list endpoints. Page tokens can only be used with the same query.
  */
-export function findFiles(req: Request, version: ApiVersion): { files: DriveFile[], nextPageToken?: string } {
+export function findFiles(req: Request, version: ApiVersion, spaces: Space[]): { files: DriveFile[], nextPageToken?: string } {
     const pageSize = getPageSize(req, version);
     const query = String(req.query.q ?? '');
     const queryHash = crypto.createHash('sha1').update(query).digest('base64url');
-    let files = driveStore.listFiles();
+    let files = driveStore.listFiles().filter(file => spaces.includes(file.space));
     if (query) {
         files = files.filter(createQueryMatcher(query, version));
     }

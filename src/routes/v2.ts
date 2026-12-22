@@ -1,17 +1,23 @@
 import * as crypto from 'crypto';
 import express, { Request, Response } from 'express';
-import { ApiError, ApiVersion, invalidParameter, sendJson } from '../errors';
+import { ApiError, ApiVersion, fileNeverWritable, invalidParameter, notSupportedForAppDataContentsV2, sendJson } from '../errors';
 import { ResourceKind, sendResource, validateFields } from '../fields';
 import { findFiles, parseInteger } from '../list';
 import { getMimeTypeByName, parseCreateMetadata, parseJsonBody, parseUpdateMetadata } from '../metadata';
 import { checkPreconditions } from '../preconditions';
 import { toV2File, toV2ParentReference, userV2 } from '../resources';
-import { DriveFile, FileMetadata, driveStore, generateDriveFileId, getEtag } from '../store';
+import { DriveFile, FileMetadata, driveStore, getEtag } from '../store';
 import { AppConfig } from '../types';
+import { checkCreateInSpace } from '../scopes';
 import { getBaseUrl, handleUpload, sendFile, sendMedia, sendNotModified } from '../uploads';
-import { getFileOrThrow, propagationDelays } from './common';
+import { getFileOrThrow, parseGeneratedIdsSpace, parseSpaces, propagationDelays } from './common';
 
 const VERSION: ApiVersion = 'v2';
+
+/** The appDataFolder can not be changed */
+const throwIfAppDataFolder = (req: Request) => {
+    if (driveStore.isAppDataFolder(String(req.params.fileId))) throw fileNeverWritable(VERSION);
+};
 
 export const createV2Router = (config: AppConfig) => {
     const app = express.Router();
@@ -50,11 +56,12 @@ export const createV2Router = (config: AppConfig) => {
 
     // Must come before /:fileId
     app.get('/drive/v2/files/generateIds', (req, res) => {
+        const space = parseGeneratedIdsSpace(req);
         const count = parseInteger(req.query.maxResults, 'max_results') ?? 10;
         sendResource(req, res, VERSION, 'other', {
             kind: 'drive#generatedIds',
-            space: req.query.space || 'drive',
-            ids: Array.from({ length: count }, generateDriveFileId)
+            space,
+            ids: driveStore.generateIds(count, space)
         });
     });
 
@@ -109,7 +116,7 @@ export const createV2Router = (config: AppConfig) => {
     });
 
     app.get('/drive/v2/files', validate('fileList'), (req, res) => {
-        const { files, nextPageToken } = findFiles(req, VERSION);
+        const { files, nextPageToken } = findFiles(req, VERSION, parseSpaces(req, VERSION));
         const url = baseUrl(req) + req.originalUrl;
         let nextLink: string | undefined;
         if (nextPageToken) {
@@ -143,7 +150,8 @@ export const createV2Router = (config: AppConfig) => {
         const result = driveStore.getChanges(
             String(req.query.pageToken || 1),
             parseInteger(req.query.maxResults, 'max_results') || 100,
-            req.query.includeDeleted !== 'false'
+            req.query.includeDeleted !== 'false',
+            parseSpaces(req, VERSION)
         );
         if (!result) throw invalidParameter('pageToken');
         sendList(req, res, 'changeList', {
@@ -179,20 +187,25 @@ export const createV2Router = (config: AppConfig) => {
     app.put('/upload/drive/v2/files/:fileId', validate('file'), (req, res) => handleUpload(req, res, VERSION, config.apiEndpoint));
 
     app.post('/drive/v2/files/:fileId/trash', (req, res) => {
+        throwIfAppDataFolder(req);
         send(req, res, driveStore.updateFile(getFile(req), { trashed: true }, { delays }));
     });
 
     app.post('/drive/v2/files/:fileId/untrash', (req, res) => {
+        throwIfAppDataFolder(req);
         send(req, res, driveStore.updateFile(getFile(req), { trashed: false }, { delays }));
     });
 
     app.post('/drive/v2/files/:fileId/touch', (req, res) => {
+        throwIfAppDataFolder(req);
         send(req, res, driveStore.updateFile(getFile(req), {}, { touch: true }));
     });
 
     app.post('/drive/v2/files/:fileId/copy', validate('file'), (req, res) => {
         const file = getFileOrThrow(req, VERSION);
-        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION);
+        // Without parents, the copy is in the folder of the file
+        const metadata = parseCreateMetadata(parseJsonBody(req.rawBody), VERSION, false);
+        checkCreateInSpace(driveStore.getSpaceOfFolder((metadata.parents || file.parents)[0] || driveStore.rootId), VERSION);
         send(req, res, driveStore.createFile({
             // Without a title, the copy has the same name
             name: file.name,
@@ -205,7 +218,7 @@ export const createV2Router = (config: AppConfig) => {
 
     const getParent = (req: Request) => {
         const file = getFileOrThrow(req, VERSION);
-        const parentId = req.params.parentId === 'root' ? driveStore.rootId : String(req.params.parentId);
+        const parentId = driveStore.resolveId(String(req.params.parentId));
         if (!file.parents.includes(parentId)) {
             throw new ApiError(404, `${parentId} is not a parent of ${file.id}`, 'notFound', { location: 'parent', locationType: 'other' });
         }
@@ -234,7 +247,10 @@ export const createV2Router = (config: AppConfig) => {
     });
 
     app.delete('/drive/v2/files/:fileId/parents/:parentId', (req, res) => {
-        driveStore.updateFile(getParent(req).file, { parents: [driveStore.rootId] });
+        const { file } = getParent(req);
+        // Without parents, the file is moved to the root folder, which is in another space
+        if (file.space !== 'drive') throw notSupportedForAppDataContentsV2();
+        driveStore.updateFile(file, { parents: [driveStore.rootId] });
         res.status(204).end();
     });
 

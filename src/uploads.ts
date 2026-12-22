@@ -1,11 +1,12 @@
 import * as crypto from 'crypto';
 import { NextFunction, Request, Response } from 'express';
-import { ApiError, ApiVersion, PlainTextError, fileNotFound } from './errors';
+import { ApiError, ApiVersion, PlainTextError, fileNeverWritable, fileNotFound } from './errors';
+import { Scope, checkReadable, getScopes, runWithScopes } from './scopes';
 import { sendResource } from './fields';
 import { getMimeTypeByName, parseCreateMetadata, parseJsonBody, parseUpdateMetadata } from './metadata';
 import { checkPreconditions, matchesEtag } from './preconditions';
 import { toV2File, toV3File } from './resources';
-import { DriveFile, FOLDER_MIME_TYPE, driveStore } from './store';
+import { APP_DATA_FOLDER_ALIAS, DriveFile, FOLDER_MIME_TYPE, driveStore } from './store';
 
 /**
  * Handles the /upload/ endpoints for v2 and v3.
@@ -57,8 +58,10 @@ interface Upload {
 
 function getExistingFile(version: ApiVersion, fileId: string | undefined): DriveFile | undefined {
     if (fileId === undefined) return undefined;
-    const file = driveStore.getFile(fileId);
+    const file = fileId === APP_DATA_FOLDER_ALIAS ? driveStore.getAppDataFolder() : driveStore.getFile(fileId);
     if (!file) throw fileNotFound(version, fileId);
+    if (driveStore.isAppDataFolder(file.id)) throw fileNeverWritable(version);
+    checkReadable(file, version);
     return file;
 }
 
@@ -114,6 +117,8 @@ interface Session extends Upload {
     /** The query params of the first request, they are not part of the location */
     query: Request['query'];
     received: Buffer;
+    /** The scopes of the token that started the upload */
+    scopes: Scope[];
     state: 'open' | 'broken' | 'cancelled' | 'done';
     resultId?: string;
 }
@@ -122,10 +127,10 @@ const sessions = new Map<string, Session>();
 
 function startResumableUpload(req: Request, res: Response, upload: Upload, apiEndpoint: string | undefined) {
     // Wrong metadata is reported here and not after the upload
-    if (!upload.fileId) parseCreateMetadata(upload.metadata, upload.version);
+    if (!upload.fileId) parseCreateMetadata(upload.metadata, upload.version, false);
 
     const uploadId = crypto.randomBytes(40).toString('base64url');
-    sessions.set(uploadId, { ...upload, query: req.query, received: Buffer.alloc(0), state: 'open' });
+    sessions.set(uploadId, { ...upload, query: req.query, received: Buffer.alloc(0), state: 'open', scopes: getScopes() });
     res.setHeader('Location', `${getBaseUrl(req, apiEndpoint)}${req.path}?uploadType=resumable&upload_id=${uploadId}`);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     if (upload.version === 'v2') {
@@ -218,7 +223,7 @@ export function handleResumableSession(req: Request, res: Response, apiEndpoint?
     }
 
     Object.defineProperty(req, 'query', { value: session.query, configurable: true });
-    const file = writeFile(req, session, session.received);
+    const file = runWithScopes(session.scopes, () => writeFile(req, session, session.received));
     session.state = 'done';
     session.resultId = file.id;
     session.received = Buffer.alloc(0);
