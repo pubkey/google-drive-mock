@@ -501,8 +501,8 @@ describe('appDataFolder', () => {
             expectError(end, 403, 'insufficientScopes', NOT_ALLOWED);
 
             expect((await call('GET', '/drive/v3/files/generateIds?count=1&space=appDataFolder&fields=space', undefined, token)).json).toEqual({ space: 'appDataFolder' });
-            const created = await call('POST', '/drive/v3/files?fields=spaces', { name: random(), parents: [config.testFolderId] }, token);
-            expect(created.json).toEqual({ spaces: ['drive'] });
+            const created = await call('POST', '/drive/v3/files?fields=id,spaces', { name: random(), parents: [config.testFolderId] }, token);
+            expect(created.json).toEqual({ id: expect.any(String), spaces: ['drive'] });
             expect((await call('PATCH', `/drive/v3/files/${driveFile}?fields=id`, { description: 'x' }, token)).status).toBe(200);
         }, LONG);
 
@@ -558,13 +558,14 @@ describe('appDataFolder', () => {
             const created = await call('POST', '/drive/v3/files?fields=id,spaces', { name: random(), parents: ['appDataFolder'] }, token);
             expect(created.json.spaces).toEqual(['appDataFolder']);
             const id = created.json.id;
-            expect((await call('POST', '/drive/v2/files?fields=spaces', { title: random(), parents: [{ id: 'appDataFolder' }] }, token)).json)
-                .toEqual({ spaces: ['appDataFolder'] });
-            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable&fields=spaces', { name: random(), parents: ['appDataFolder'] }, token);
+            // Each response of a created file has its ID, so that config.ts deletes it
+            expect((await call('POST', '/drive/v2/files?fields=id,spaces', { title: random(), parents: [{ id: 'appDataFolder' }] }, token)).json)
+                .toEqual({ id: expect.any(String), spaces: ['appDataFolder'] });
+            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable&fields=id,spaces', { name: random(), parents: ['appDataFolder'] }, token);
             const end = await call('PUT', start.headers.get('location')!, 'abc', { Authorization: '', 'Content-Type': 'text/plain' });
-            expect(end.json).toEqual({ spaces: ['appDataFolder'] });
+            expect(end.json).toEqual({ id: expect.any(String), spaces: ['appDataFolder'] });
             expect((await call('PATCH', `/drive/v3/files/${id}?fields=trashed`, { trashed: true }, token)).json).toEqual({ trashed: true });
-            expect((await call('POST', `/drive/v3/files/${id}/copy?fields=spaces`, {}, token)).json).toEqual({ spaces: ['appDataFolder'] });
+            expect((await call('POST', `/drive/v3/files/${id}/copy?fields=id,spaces`, {}, token)).json).toEqual({ id: expect.any(String), spaces: ['appDataFolder'] });
 
             const PERMISSIONS = 'The user does not have sufficient permissions for this file.';
             expectError(await call('POST', '/drive/v3/files', { name: random() }, token), 403, 'insufficientFilePermissions', PERMISSIONS);
