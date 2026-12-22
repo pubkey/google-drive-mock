@@ -22,6 +22,12 @@ interface PartResponse {
     headers: OutgoingHttpHeaders;
     body: Buffer;
     isUnknownRoute?: boolean;
+    /**
+     * backend: has Date, and with a body also Expires and Cache-Control
+     * frontend: rejected before the backend, no Date and no caching headers
+     * router: like frontend, but it does not change the caching headers of the batch
+     */
+    origin: 'backend' | 'frontend' | 'router';
 }
 
 /** Errors of the whole batch are inside of an array */
@@ -95,7 +101,8 @@ function runRequest(api: Express, part: BatchPart, headers: Record<string, strin
                 status: res.statusCode,
                 headers: res.getHeaders(),
                 body: Buffer.concat(chunks),
-                isUnknownRoute: (res as Response).locals?.isUnknownRoute
+                isUnknownRoute: (res as Response).locals?.isUnknownRoute,
+                origin: (res as Response).locals?.cache === 'none' ? 'frontend' : 'backend'
             });
             return res;
         }) as typeof res.end;
@@ -103,10 +110,11 @@ function runRequest(api: Express, part: BatchPart, headers: Record<string, strin
     });
 }
 
-const toErrorResponse = (error: ApiError): PartResponse => ({
+const toErrorResponse = (error: ApiError, origin: PartResponse['origin'] = 'frontend'): PartResponse => ({
     status: error.code,
     headers: { 'content-type': 'application/json; charset=UTF-8' },
-    body: Buffer.from(JSON.stringify(error.body, null, 2) + '\n')
+    body: Buffer.from(JSON.stringify(error.body, null, 2) + '\n'),
+    origin
 });
 
 async function runPart(api: Express, part: BatchPart, req: Request, version: ApiVersion): Promise<PartResponse> {
@@ -115,7 +123,7 @@ async function runPart(api: Express, part: BatchPart, req: Request, version: Api
     if (path.startsWith(`/drive/${otherVersion}/`)) {
         return toErrorResponse(new ApiError(400, 'The request did not match the specified API.', 'endpointConstraintMismatch', {
             location: 'path', locationType: 'other'
-        }));
+        }), 'router');
     }
     const isDrive = path.startsWith(`/drive/${version}/`);
     const authorization = req.get('authorization');
@@ -147,17 +155,23 @@ const HEADER_NAMES: Record<string, string> = {
     'www-authenticate': 'WWW-Authenticate',
     etag: 'ETag',
     location: 'Location',
-    'content-type': 'Content-Type'
+    'content-type': 'Content-Type',
+    // Lower case like in the real API, only the redirect of alt=media has it
+    'cache-control': 'cache-control'
 };
 
-function formatPart({ contentId }: BatchPart, { status, headers, body }: PartResponse): Buffer {
+function formatPart({ contentId }: BatchPart, { status, headers, body, origin }: PartResponse): Buffer {
     const lines = ['Content-Type: application/http'];
     if (contentId) {
         // '<item-0>' is answered with '<response-item-0>'
         lines.push(`Content-ID: ${contentId.replace(/^<?/, '$&response-')}`);
     }
     lines.push('', `HTTP/1.1 ${status} ${STATUS_CODES[status] || ''}`);
-    lines.push(`Date: ${new Date().toUTCString()}`);
+    if (origin === 'backend') {
+        const date = new Date().toUTCString();
+        lines.push(`Date: ${date}`);
+        if (body.length > 0) lines.push(`Expires: ${date}`, 'Cache-Control: private, max-age=0');
+    }
     for (const [key, name] of Object.entries(HEADER_NAMES)) {
         if (headers[key] && (key !== 'content-type' || body.length > 0)) lines.push(`${name}: ${headers[key]}`);
     }
@@ -178,9 +192,13 @@ export const createBatchHandler = (api: Express, version: ApiVersion) => async (
     const responseBoundary = `batch_${crypto.randomBytes(24).toString('base64url')}`;
     // The real API sends an empty line before the first boundary
     const chunks: Buffer[] = [Buffer.from('\r\n')];
+    let reachedBackend = false;
     for (const part of parts) {
-        chunks.push(Buffer.from(`--${responseBoundary}\r\n`), formatPart(part, await runPart(api, part, req, version)));
+        const response = await runPart(api, part, req, version);
+        reachedBackend ||= response.origin !== 'frontend';
+        chunks.push(Buffer.from(`--${responseBoundary}\r\n`), formatPart(part, response));
     }
+    if (!reachedBackend) res.locals.cache = 'noCache';
     chunks.push(Buffer.from(`--${responseBoundary}--\r\n`));
 
     res.setHeader('Content-Type', `multipart/mixed; boundary=${responseBoundary}`);

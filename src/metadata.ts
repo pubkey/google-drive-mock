@@ -46,7 +46,9 @@ export function parseJsonBody(body: Buffer | undefined): Record<string, unknown>
     try {
         json = JSON.parse(text);
     } catch (error) {
-        throw new ApiError(400, `Invalid JSON payload received. ${(error as Error).message}`, 'parseError', { status: 'INVALID_ARGUMENT' });
+        throw new ApiError(400, `Invalid JSON payload received. ${(error as Error).message}`, 'parseError', {
+            status: 'INVALID_ARGUMENT', cache: 'none'
+        });
     }
     return typeof json === 'object' && json !== null && !Array.isArray(json) ? json as Record<string, unknown> : {};
 }
@@ -61,7 +63,8 @@ function parseTime(value: unknown): string | undefined {
     const time = match ? Date.parse(`${match[1]}.${(match[2] || '').slice(0, 3).padEnd(3, '0')}${match[3]}`) : NaN;
     if (isNaN(time)) {
         const isTooShort = /^\d{4}(-\d\d(-\d\d(T\d\d(:\d\d(:\d\d(\.\d+)?)?)?)?)?)?$/.test(text);
-        throw new ApiError(400, `Invalid value for: Invalid format: "${text}"${isTooShort ? ' is too short' : ''}`, 'invalid');
+        // Like a JSON parse error, this is found before the backend, so there are no caching headers
+        throw new ApiError(400, `Invalid value for: Invalid format: "${text}"${isTooShort ? ' is too short' : ''}`, 'invalid', { cache: 'none' });
     }
     return new Date(time).toISOString();
 }

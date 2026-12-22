@@ -8,7 +8,7 @@ import { createV3Router } from './routes/v3';
 import { simulateDelay } from './simulate-delay';
 import { driveStore } from './store';
 import { AppConfig } from './types';
-import { handleResumableSession, isResumableSession } from './uploads';
+import { handleResumableSession, handleUploadPreflight, isResumableSession } from './uploads';
 
 const VALID_TOKENS = ['valid-token', 'another-valid-token'];
 
@@ -22,6 +22,7 @@ function checkAuthorization(req: Request, res: Response, next: NextFunction) {
 
 function handleError(error: unknown, req: Request, res: Response, next: NextFunction) {
     if (isBatchError(error)) {
+        res.locals.cache = 'none';
         sendJson(res.status(error.code), [error.body]);
     } else if (error instanceof ApiError || error instanceof PlainTextError) {
         sendError(res, error);
@@ -36,6 +37,7 @@ function handleError(error: unknown, req: Request, res: Response, next: NextFunc
 function sendUnknownRoute(req: Request, res: Response) {
     res.removeHeader('Access-Control-Allow-Origin');
     res.locals.isUnknownRoute = true;
+    res.locals.cache = 'none';
     res.status(404).type('text/html').send('<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)!!1</title>');
 }
 
@@ -85,6 +87,7 @@ const createApp = (config: AppConfig = {}) => {
         // Must run before cors() to also delay the preflight requests
         app.use(simulateDelay);
     }
+    app.use('/upload', (req, res, next) => req.method === 'OPTIONS' ? handleUploadPreflight(req, res, next) : next());
     app.use(cors({
         origin: true,
         methods: 'DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT',

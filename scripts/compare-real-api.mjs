@@ -747,11 +747,17 @@ function startMock() {
 }
 
 // Values that are different on every run
-const VOLATILE = /^(date|content-length|x-guploader-uploadid|server|alt-svc|connection|keep-alive|transfer-encoding|x-powered-by|expires|pragma)$/;
+const VOLATILE = /^(date|content-length|x-guploader-uploadid|server|alt-svc|connection|keep-alive|transfer-encoding|x-powered-by)$/;
 export function comparable(entry) {
     return JSON.parse(JSON.stringify(entry ?? { missing: true }, (k, v) => {
         if (k === 'ms' || VOLATILE.test(k)) return undefined;
         if (k === 'request' || k === 'requestHeaders') return undefined;
+        // Either a fixed date in the past or the time of the response
+        if (k === 'expires' && typeof v === 'string' && !v.includes('1990')) return '<now>';
+        // The real API changes the order and repeats vary, only the set of headers matters
+        if (k === 'access-control-expose-headers' && typeof v === 'string') {
+            return [...new Set(v.split(',').map(h => h.trim().toLowerCase()))].sort().join(',');
+        }
         if (typeof v === 'string') {
             return v
                 .replace(/"?\\?"[A-Za-z0-9+/_=-]{12,40}\\?""?/g, '<etag>')

@@ -1,5 +1,5 @@
 import express, { Request } from 'express';
-import { ApiVersion, invalidParameter, requiredParameter } from '../errors';
+import { ApiError, ApiVersion, invalidParameter, requiredParameter } from '../errors';
 import { ResourceKind, sendResource, validateFields } from '../fields';
 import { findFiles, parseInteger } from '../list';
 import { parseCreateMetadata, getMimeTypeByName, parseJsonBody, parseUpdateMetadata } from '../metadata';
@@ -98,7 +98,10 @@ export const createV3Router = (config: AppConfig) => {
     });
 
     app.get('/drive/v3/changes', validate('changeList'), (req, res) => {
-        if (!req.query.pageToken) throw requiredParameter('pageToken');
+        if (!req.query.pageToken) {
+            // In v3 the gateway checks this, so there are no caching headers
+            throw new ApiError(400, 'Required parameter: pageToken', 'required', { location: 'pageToken', locationType: 'parameter', cache: 'none' });
+        }
         const result = driveStore.getChanges(
             String(req.query.pageToken),
             parseInteger(req.query.pageSize, 'page_size') || 100,

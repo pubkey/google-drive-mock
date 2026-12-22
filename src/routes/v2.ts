@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import { ApiError, ApiVersion, invalidParameter, sendJson } from '../errors';
 import { ResourceKind, sendResource, validateFields } from '../fields';
@@ -17,7 +18,15 @@ export const createV2Router = (config: AppConfig) => {
     const delays = propagationDelays(config);
     const baseUrl = (req: Request) => getBaseUrl(req, config.apiEndpoint);
     const validate = (kind: ResourceKind): express.RequestHandler => (req, res, next) => {
-        validateFields(req, VERSION, kind);
+        try {
+            validateFields(req, VERSION, kind);
+        } catch (error) {
+            // Like a successful response, the error has an ETag that is a hash of the body
+            if (error instanceof ApiError) {
+                error.headers.ETag = `"${crypto.createHash('sha1').update(JSON.stringify(error.body)).digest('base64url')}"`;
+            }
+            throw error;
+        }
         next();
     };
     const getFile = (req: Request) => {

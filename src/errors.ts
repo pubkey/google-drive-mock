@@ -2,6 +2,15 @@ import { Response } from 'express';
 
 export type ApiVersion = 'v2' | 'v3';
 
+/**
+ * The caching headers of the real API depend on the server that answers:
+ * - noStore: the API backend, for results and field selection errors
+ * - private: the API backend, for all other errors
+ * - noCache: a batch in which no part reached the backend
+ * - none: the frontend, for auth errors, JSON parse errors, unknown routes, 308, 499 and malformed headers
+ */
+export type CacheKind = 'noStore' | 'private' | 'noCache' | 'none';
+
 interface ErrorOptions {
     location?: string;
     locationType?: string;
@@ -12,6 +21,7 @@ interface ErrorOptions {
     innerMessage?: string;
     domain?: string | null;
     headers?: Record<string, string>;
+    cache?: CacheKind;
 }
 
 /**
@@ -20,11 +30,13 @@ interface ErrorOptions {
 export class ApiError extends Error {
     readonly body: { error: Record<string, unknown> };
     readonly headers: Record<string, string>;
+    readonly cache: CacheKind;
 
     constructor(readonly code: number, message: string, reason: string, options: ErrorOptions = {}) {
         super(message);
-        const { location, locationType, status, details, innerMessage, domain = 'global', headers = {} } = options;
+        const { location, locationType, status, details, innerMessage, domain = 'global', headers = {}, cache = 'private' } = options;
         this.headers = headers;
+        this.cache = cache;
         this.body = {
             error: {
                 code,
@@ -43,11 +55,11 @@ export class ApiError extends Error {
 }
 
 /**
- * Some errors of the upload server are plain text and can not be read by
- * browsers, because they have no CORS headers.
+ * Some errors of the upload server are plain text. Some of them have CORS headers, but in browsers
+ * those requests already fail in the preflight, which is answered with the same error.
  */
 export class PlainTextError extends Error {
-    constructor(readonly code: number, message: string) {
+    constructor(readonly code: number, message: string, readonly hasCors = true) {
         super(message);
     }
 }
@@ -58,14 +70,15 @@ export const fileNotFound = (version: ApiVersion, fileId: string) => version ===
     : new ApiError(404, `File not found: ${fileId}.`, 'notFound', { location: 'fileId', locationType: 'parameter' });
 
 // The location is also If-Match when the If-None-Match header was the reason
-export const preconditionFailed = () =>
-    new ApiError(412, 'Precondition Failed', 'conditionNotMet', { location: 'If-Match', locationType: 'header' });
+export const preconditionFailed = (cache: CacheKind = 'private') =>
+    new ApiError(412, 'Precondition Failed', 'conditionNotMet', { location: 'If-Match', locationType: 'header', cache });
 
 export const invalidParameter = (parameter: string, message = 'Invalid Value', reason = 'invalid') =>
     new ApiError(400, message, reason, { location: parameter, locationType: 'parameter' });
 
-export const invalidFieldSelection = (field: string) =>
-    invalidParameter('fields', `Invalid field selection ${field}`, 'invalidParameter');
+export const invalidFieldSelection = (field: string) => new ApiError(400, `Invalid field selection ${field}`, 'invalidParameter', {
+    location: 'fields', locationType: 'parameter', cache: 'noStore'
+});
 
 export const requiredParameter = (parameter: string, message = `Required parameter: ${parameter}`) =>
     invalidParameter(parameter, message, 'required');
@@ -87,7 +100,8 @@ export const invalidCredentials = () => new ApiError(
         location: 'Authorization',
         locationType: 'header',
         status: 'UNAUTHENTICATED',
-        headers: { 'WWW-Authenticate': `${REALM}, error="invalid_token"` }
+        headers: { 'WWW-Authenticate': `${REALM}, error="invalid_token"` },
+        cache: 'none'
     }
 );
 
@@ -100,6 +114,7 @@ export const missingCredentials = (method: string) => {
         const message = 'Permission denied on the service.';
         return new ApiError(403, message, 'forbidden', {
             status: 'PERMISSION_DENIED',
+            cache: 'none',
             details: [
                 { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ACCESS_DENIED', domain: 'googleapis.com', metadata },
                 { '@type': 'type.googleapis.com/google.rpc.LocalizedMessage', locale: 'en-US', message }
@@ -112,15 +127,19 @@ export const missingCredentials = (method: string) => {
         locationType: 'header',
         status: 'UNAUTHENTICATED',
         details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'CREDENTIALS_MISSING', domain: 'googleapis.com', metadata }],
-        headers: { 'WWW-Authenticate': REALM }
+        headers: { 'WWW-Authenticate': REALM },
+        cache: 'none'
     });
 };
 
 export function sendError(res: Response, error: unknown) {
     if (error instanceof PlainTextError) {
-        res.removeHeader('Access-Control-Allow-Origin');
+        res.locals.cache = 'none';
+        res.locals.isUploadServer = true;
+        if (!error.hasCors) res.removeHeader('Access-Control-Allow-Origin');
         res.status(error.code).type('text/plain').send(error.message);
     } else if (error instanceof ApiError) {
+        res.locals.cache = error.cache;
         res.set(error.headers);
         sendJson(res.status(error.code), error.body);
     } else {

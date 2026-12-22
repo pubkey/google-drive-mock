@@ -65,6 +65,23 @@ describe('Details of the real Google Drive API', () => {
         if (location) expect(res.json.error.errors[0].location).toBe(location);
     }
 
+    const NO_STORE = 'no-cache, no-store, max-age=0, must-revalidate';
+    /** Cache-Control, Expires and Pragma are readable in browsers without being exposed */
+    function expectCaching(res: Result, cacheControl: string | null) {
+        const expires = res.headers.get('expires');
+        const pragma = res.headers.get('pragma');
+        expect(res.headers.get('cache-control')).toBe(cacheControl);
+        if (cacheControl === NO_STORE) {
+            expect([expires, pragma]).toEqual(['Mon, 01 Jan 1990 00:00:00 GMT', 'no-cache']);
+        } else if (cacheControl === null || cacheControl === 'no-cache') {
+            expect([expires, pragma]).toEqual([null, cacheControl]);
+        } else {
+            // the time of the response
+            expect(Math.abs(Date.parse(expires!) - Date.now())).toBeLessThan(10 * 60 * 1000);
+            expect(pragma).toBeNull();
+        }
+    }
+
     async function waitUntil(condition: () => Promise<boolean>) {
         for (let i = 0; i < 60; i++) {
             if (await condition()) return;
@@ -407,6 +424,59 @@ describe('Details of the real Google Drive API', () => {
             expect(done.json).toEqual({ id: expect.any(String), size: String(size + 5), mimeType: 'text/plain' });
         }, LONG);
 
+        it('uploading content to a folder keeps the folder', async () => {
+            const folder = await createFolder();
+            const res = await call('PATCH', `/upload/drive/v3/files/${folder}?uploadType=media&fields=mimeType`, 'a', { 'Content-Type': 'text/plain' });
+            expect(res.status).toBe(200);
+            expect(res.json.mimeType).toBe(FOLDER);
+        }, LONG);
+
+        it('resumable status responses have no caching headers and expose more headers', async () => {
+            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable', { name: random(), parents: [config.testFolderId] });
+            const location = start.headers.get('location')!;
+            const size = 256 * 1024;
+            // Browsers send their own origin
+            const headers = { Authorization: '', Origin: 'http://localhost:8080' };
+            const chunk = await call('PUT', location, 'x'.repeat(size), { ...headers, 'Content-Range': `bytes 0-${size - 1}/*` });
+            expect(chunk.status).toBe(308);
+            expectCaching(chunk, null);
+            expect(chunk.headers.get('access-control-allow-credentials')).toBe('true');
+            const exposed = chunk.headers.get('access-control-expose-headers')!.split(', ');
+            expect(exposed).toEqual(expect.arrayContaining(['Access-Control-Allow-Credentials', 'Access-Control-Expose-Headers', 'Range', 'X-GUploader-UploadID']));
+            expect((await call('DELETE', location, undefined, headers)).status).toBe(499);
+        }, LONG);
+
+        it('preflights of uploads', async () => {
+            // Browsers can not send them on their own
+            if (isBrowser) return;
+            const preflight = (path: string) => fetch(path.startsWith('http') ? path : config.baseUrl + path, {
+                method: 'OPTIONS',
+                headers: { Origin: 'http://localhost:8080', 'Access-Control-Request-Method': 'PUT', 'Access-Control-Request-Headers': 'content-range' }
+            });
+            // These fail like the request, so browsers can not send the request
+            for (const [path, status, text] of [
+                ['/upload/drive/v3/files?uploadType=foo', 400, 'Bad Request'],
+                ['/upload/drive/v3/files?uploadType=resumable&upload_id=invalid', 404, 'Not Found']
+            ] as const) {
+                const res = await preflight(path);
+                expect([res.status, await res.text()]).toEqual([status, text]);
+                expect(res.headers.get('access-control-allow-origin')).toBeNull();
+            }
+            const upload = await preflight('/upload/drive/v3/files?uploadType=media');
+            expect(upload.status).toBe(200);
+            expect(upload.headers.get('cache-control')).toBe('private, max-age=0');
+            expect((await preflight('/drive/v3/files')).headers.get('cache-control')).toBeNull();
+
+            const start = await call('POST', '/upload/drive/v3/files?uploadType=resumable', { name: random(), parents: [config.testFolderId] });
+            const location = start.headers.get('location')!;
+            const session = await preflight(location);
+            expect(session.status).toBe(200);
+            expect(session.headers.get('cache-control')).toBeNull();
+            expect(session.headers.get('access-control-allow-credentials')).toBe('true');
+            expect(session.headers.get('access-control-allow-methods')).toBe('PUT');
+            expect((await call('DELETE', location, undefined, { Authorization: '' })).status).toBe(499);
+        }, LONG);
+
         it('resumable update with If-Match', async () => {
             const id = await create();
             const { etag } = await getV2(id);
@@ -474,6 +544,19 @@ describe('Details of the real Google Drive API', () => {
             expect(statuses(res)).toEqual([400, 302, 400, 404, 200, 200, 404, 401, 204]);
         }, LONG);
 
+        it('caching headers of the parts and of the batch', async () => {
+            const id = await create();
+            const res = await batch(part(`GET /drive/v3/files/${id}?fields=id`) + part('GET /drive/v3/foo'));
+            expectCaching(res, NO_STORE);
+            const boundary = /boundary=(\S+)/.exec(res.headers.get('content-type')!)![1];
+            const [found, unknown] = res.text.split(`--${boundary}`).slice(1);
+            // Parts that reached the backend have a Date and caching headers
+            expect(found).toMatch(/\r\nDate: .+\r\nExpires: .+\r\nCache-Control: private, max-age=0\r\n/);
+            expect(unknown).not.toMatch(/Date:|Cache-Control:/i);
+            // No part reached the backend
+            expectCaching(await batch(part(`GET /drive/v3/files/${id}`), { Authorization: '' }), 'no-cache');
+        }, LONG);
+
         it('errors', async () => {
             const get = part('GET /drive/v3/files/doesnotexist');
             // The token is only checked for the parts
@@ -522,6 +605,23 @@ describe('Details of the real Google Drive API', () => {
             expect(write.headers.get('www-authenticate')).toBe('Bearer realm="https://accounts.google.com/"');
             expectError(await call('GET', '/drive/v3/files', undefined, noAuth), 403, 'forbidden');
             expectError(await call('GET', '/drive/v3/files', undefined, { Authorization: 'Basic abc' }), 403, 'forbidden');
+        }, LONG);
+
+        it('caching headers depend on the server that answers', async () => {
+            const id = await create();
+            await putMedia(id, 'hello');
+            expectCaching(await call('GET', `/drive/v3/files/${id}`), NO_STORE);
+            expectCaching(await call('GET', `/drive/v3/files/${id}?fields=foo`), NO_STORE);
+            expectCaching(await call('GET', '/drive/v3/files/doesnotexist'), 'private, max-age=0');
+            expectCaching(await call('GET', `/drive/v3/files/${id}?alt=media`), 'private, max-age=0, must-revalidate');
+            expectCaching(await call('GET', `/drive/v3/files/${id}?alt=media`, undefined, { Range: 'bytes=100-200' }), 'private, max-age=0');
+            const { etag } = await getV2(id);
+            expectCaching(await call('PATCH', `/drive/v2/files/${id}`, {}, { 'If-Match': '"old"' }), 'private, max-age=0');
+            // Rejected before the backend
+            expectCaching(await call('GET', '/drive/v3/files', undefined, { Authorization: '' }), null);
+            expectCaching(await call('POST', '/drive/v3/files', '{invalid', { 'Content-Type': 'application/json' }), null);
+            expectCaching(await call('PATCH', `/drive/v2/files/${id}`, {}, { 'If-Match': etag.replace(/"/g, '') }), null);
+            expectCaching(await call('GET', '/drive/v3/changes'), null);
         }, LONG);
 
         it('invalid JSON', async () => {
